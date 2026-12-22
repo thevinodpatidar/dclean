@@ -1,0 +1,1084 @@
+#!/bin/bash
+# dclean: scan disk hogs and clear regenerable caches, with previews and confirmation.
+set -u
+VERSION=1.1.0
+TRASHMODE=1   # 1 default: restorable targets go to ~/.Trash; 0 = delete permanently; 2 = trash everything
+DRYRUN=0   # 1 = nothing may be deleted or run; enforced inside safe_rm, run_live and wt_remove
+
+# ---- hardened environment: nothing the caller's environment says may steer what is deleted or run ----
+umask 077
+IFS=$' \t\n'
+PATH_USER=$PATH                       # only used to find third-party tools (docker, pnpm); see ext_path
+PATH=/usr/bin:/bin:/usr/sbin:/sbin    # system tools (rm, find, du, git) always come from here
+unalias -a 2>/dev/null
+unset BASH_ENV ENV CDPATH GLOBIGNORE POSIXLY_CORRECT SHELLOPTS BASHOPTS PS4 DEVELOPER_DIR SDKROOT TOOLCHAINS \
+      GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_EXEC_PATH GIT_EXTERNAL_DIFF GIT_SSH GIT_SSH_COMMAND GIT_ASKPASS \
+      GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_PAGER GIT_PROXY_COMMAND GIT_TEMPLATE_DIR GIT_CONFIG_GLOBAL 2>/dev/null
+[ "$(id -u)" -eq 0 ] && { echo "dclean: refusing to run as root. Do not use sudo." >&2; exit 1; }
+[ "$(uname)" = Darwin ] || { echo "dclean: macOS only" >&2; exit 1; }
+# home comes from the user database, never from $HOME (an env var anyone can change)
+H=$(dscl . -read "/Users/$(id -un)" NFSHomeDirectory 2>/dev/null | awk '{print $2}')
+[ -n "$H" ] && [ -d "$H" ] || { echo "dclean: cannot determine your home folder" >&2; exit 1; }
+[ "$H" = "${HOME:-}" ] || { echo "dclean: \$HOME ($HOME) does not match your real home ($H). Refusing." >&2; exit 1; }
+HP=$(cd -P "$H" && pwd -P); TL='~'
+DATA_VOL=/System/Volumes/Data            # volume whose free space we report
+PKG_CACHES=(Yarn Homebrew CocoaPods pnpm)     # package-manager folders in ~/Library/Caches (target devcaches)
+PKG_RE=$(IFS="|"; echo "${PKG_CACHES[*]}")
+NAMES=(turbo npm pnpm xcode sims devcaches logs modules caches shots installers trash worktrees docker)
+SAFE_ALL=(turbo npm pnpm xcode sims devcaches logs)
+WORK=$(mktemp -d "$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null || echo /private/tmp)dclean.XXXXXX") || { echo "dclean: cannot create a private temp dir" >&2; exit 1; }
+cleanup() { case "$WORK" in */dclean.??????) rm -rf -- "$WORK" ;; esac; [ -t 1 ] && printf '\033[?25h\033[?7h'; return 0; }
+trap cleanup EXIT
+trap 'echo; echo "interrupted" >&2; exit 130' INT TERM HUP
+
+# never delete these, nor anything that contains one of them
+PROT=("$HP" "$HP/Documents" "$HP/Desktop" "$HP/Downloads" "$HP/Library" "$HP/Pictures" "$HP/Movies" "$HP/Music" "$HP/Public"
+  "$HP/Applications" "$HP/.ssh" "$HP/.gnupg" "$HP/.config" "$HP/.aws" "$HP/.kube" "$HP/.docker" "$HP/.Trash" "$HP/.npm" "$HP/.local"
+  "$HP/Library/Keychains" "$HP/Library/Application Support" "$HP/Library/Mobile Documents" "$HP/Library/Containers"
+  "$HP/Library/Preferences" "$HP/Library/Caches" "$HP/Library/Logs" "$HP/Library/Developer" "$HP/Library/Developer/Xcode")
+NC=(! -path '*[[:cntrl:]]*')            # find: skip names with control characters (parsing and terminal tricks)
+
+# strip control, bidi and zero-width characters from anything that came from disk, git or the process list
+san() {
+  local LC_ALL=C s=$1
+  s=${s//[[:cntrl:]]/?}
+  s=${s//$'\xc2'[$'\x80'-$'\x9f']/?}
+  s=${s//$'\xe2\x80'[$'\x8b'-$'\x8f'$'\xaa'-$'\xae']/?}
+  s=${s//$'\xe2\x81'[$'\xa6'-$'\xa9']/?}
+  printf '%s' "$s"
+}
+# same for a stream (keeps newlines and tabs)
+sanl() { /usr/bin/perl -CSD -pe 's/[^\P{Cc}\n\t]|[\x{200B}-\x{200F}\x{202A}-\x{202E}\x{2060}-\x{2069}\x{FEFF}]/?/g'; }
+dp() { san "${1/#$H/$TL}"; }            # path for display
+
+# physical absolute path of $1 (parents resolved, last component kept as is); fails on control characters
+phys() {
+  local p=$1 d
+  case "$p" in /*) ;; *) return 1 ;; esac
+  case "$p" in *[[:cntrl:]]*) return 1 ;; esac
+  case "${p##*/}" in ""|.|..) return 1 ;; esac
+  d=${p%/*}; [ -z "$d" ] && d=/
+  d=$(cd -P -- "$d" 2>/dev/null && pwd -P) || return 1
+  if [ "$d" = / ]; then printf '/%s' "${p##*/}"; else printf '%s/%s' "$d" "${p##*/}"; fi
+}
+within() { case "$1" in "$2"/*) return 0 ;; esac; return 1; }   # strictly inside
+
+# set PH to the physical path if deleting $2 is allowed for target $1; otherwise WHY says why
+path_ok() {
+  local t=$1 r d ok=0 base; PH=; WHY=
+  PH=$(phys "$2") || { WHY="not an absolute path, or has control characters"; PH=; return 1; }
+  [ "$(stat -f %u -- "$PH" 2>/dev/null)" = "$(id -u)" ] || { WHY="not owned by you or gone"; return 1; }
+  # race hardening: nobody else may be able to swap entries in the folder that holds this path
+  d=${PH%/*}; [ -z "$d" ] && d=/
+  [ "$(stat -f %u -- "$d" 2>/dev/null)" = "$(id -u)" ] || { WHY="parent folder is not owned by you"; return 1; }
+  case "$(stat -f %Lp -- "$d" 2>/dev/null)" in *[2367][0-7]|*[0-7][2367]) WHY="parent folder is writable by others"; return 1 ;; esac
+  for r in "${PROT[@]}"; do
+    [ "$PH" = "$r" ] && { WHY="protected folder"; return 1; }
+    case "$r/" in "$PH"/*) WHY="would contain a protected folder"; return 1 ;; esac
+  done
+  case "$PH/" in */.ssh/*|*/.gnupg/*|*/Keychains/*) WHY="credentials folder"; return 1 ;; esac
+  base=${PH##*/}
+  case "$t" in
+    npm)    [ "$PH" = "$HP/.npm/_cacache" ] || within "$PH" "$HP/.npm/_cacache" && ok=1 ;;
+    xcode)  [ "$PH" = "$HP/Library/Developer/Xcode/DerivedData" ] || within "$PH" "$HP/Library/Developer/Xcode/DerivedData" && ok=1 ;;
+    devcaches) for d in "${PKG_CACHES[@]}"; do within "$PH" "$HP/Library/Caches/$d" && ok=1; done ;;
+    logs)   within "$PH" "$HP/Library/Logs" && ok=1 ;;
+    caches) within "$PH" "$HP/Library/Caches" && ok=1 ;;
+    trash)  within "$PH" "$HP/.Trash" && ok=1 ;;
+    turbo)  case "$PH/" in */.turbo/cache/*) for r in "${ROOTS[@]}"; do within "$PH" "$r" && ok=1; done ;; esac ;;
+    modules) case "$PH/" in */node_modules/*|*/.next/*) for r in "${ROOTS[@]}"; do within "$PH" "$r" && ok=1; done ;; esac ;;
+    shots)  [ -f "$PH" ] && [ ! -L "$PH" ] || { WHY="not a regular file"; return 1; }
+            case "$base" in [Ss]creenshot*|"Screen Shot"*|"Screen Recording"*) ;; *) WHY="name does not match"; return 1 ;; esac
+            for d in Desktop Documents Movies Pictures; do within "$PH" "$HP/$d" && ok=1; done ;;
+    installers) [ -f "$PH" ] && [ ! -L "$PH" ] || { WHY="not a regular file"; return 1; }
+            case "$base" in *.dmg|*.DMG|*.pkg|*.PKG|*.iso|*.ISO) ;; *) WHY="not an installer"; return 1 ;; esac
+            [ "${PH%/*}" = "$HP/Downloads" ] && ok=1 ;;
+  esac
+  [ $ok -eq 1 ] || { WHY="outside the folders this target is allowed to touch"; return 1; }
+  return 0
+}
+
+# names that usually hold secrets or irreplaceable personal data; matched case-insensitively on the base name
+is_sensitive_name() {
+  local n; n=$(printf '%s' "$1" | tr 'A-Z' 'a-z')
+  case "$n" in
+    .env|.env.*|*.env|.envrc|.netrc|.npmrc|.pypirc|.pgpass|.git-credentials|.htpasswd|credentials|credentials.json|secrets.*|secret.*|*.secret) return 0 ;;
+    id_rsa|id_dsa|id_ecdsa|id_ed25519|id_rsa.*|*.pem|*.key|*.p12|*.pfx|*.p8|*.jks|*.keystore|*.mobileprovision|*.cer|*.crt|*.gpg|*.asc|*.pgp|*.kdbx|*.keychain|*.keychain-db) return 0 ;;
+    "login data"|"web data"|cookies|cookies.sqlite|"cookies.binarycookies"|logins.json|key4.db|key3.db|"local state"|history|places.sqlite|wallet.dat|*.wallet) return 0 ;;
+    *seed*phrase*|*recovery*key*|*backup*code*|*private*key*|*passw*|*2fa*|*totp*|*.ovpn|*.tfvars|terraform.tfstate|*.tfstate) return 0 ;;
+  esac
+  return 1
+}
+
+# print the first sensitive file inside $1 (a file or folder), skipping regenerable dependency folders; nothing if clean
+find_sensitive() {
+  local p=$1 f
+  if [ -f "$p" ] || [ -L "$p" ]; then is_sensitive_name "${p##*/}" && printf '%s' "$p"; return 0; fi
+  [ -d "$p" ] || return 0
+  while IFS= read -r f; do
+    is_sensitive_name "${f##*/}" && { printf '%s' "$f"; return 0; }
+  done < <(find "$p" \( -name node_modules -o -name .next -o -name .git -o -name .turbo \) -prune -o -type f -print 2>/dev/null | head -20000)
+  return 0
+}
+
+# the only function that deletes files from disk
+safe_rm() {
+  local hit
+  path_ok "$1" "$2" || return 1
+  case "$1" in
+    modules|turbo|xcode|npm|logs) ;;
+    *) hit=$(find_sensitive "$PH"); [ -z "$hit" ] || { WHY="holds sensitive data ($(basename -- "$hit" | sanl)), kept"; return 1; } ;;
+  esac
+  [ "$DRYRUN" = 1 ] && return 0
+  if use_trash "$1"; then to_trash "$PH"; return; fi
+  rm -rf -- "$PH"
+}
+
+# regenerable targets are not worth trashing: it would free no space and they rebuild anyway
+use_trash() {
+  [ "$1" = trash ] && return 1
+  case "$TRASHMODE" in 0) return 1 ;; 2) return 0 ;; esac
+  case "$1" in caches|shots|installers) return 0 ;; esac
+  return 1
+}
+
+# move to ~/.Trash under a unique name; same volume, so it is an instant rename and fully restorable
+to_trash() {
+  local src=$1 base dest n=0 tdir="$HP/.Trash"
+  [ -d "$tdir" ] && [ ! -L "$tdir" ] && [ "$(stat -f %u -- "$tdir")" = "$(id -u)" ] || { WHY="~/.Trash is missing or not yours"; return 1; }
+  base=${src##*/}; dest="$tdir/$base"
+  while [ -e "$dest" ] || [ -L "$dest" ]; do n=$((n+1)); dest="$tdir/$base dclean-$(date +%H%M%S)-$n"; done
+  /bin/mv -n -- "$src" "$dest" 2>/dev/null && [ ! -e "$src" ] || { WHY="could not move to Trash (different volume or in use)"; return 1; }
+}
+
+# git against a repo we do not trust: neutralise every config key that can run code
+gitq() {
+  GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0 GIT_PAGER=cat GIT_CONFIG_NOSYSTEM=1 /usr/bin/git \
+    -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.pager=cat -c core.editor=: -c core.sshCommand=: \
+    -c protocol.ext.allow=never -c credential.helper= -c diff.external= -c gc.auto=0 -c maintenance.auto=false "$@"
+}
+
+# find a third-party tool in the caller's PATH, but only trust a root- or user-owned, not world-writable binary
+ext_path() {
+  local n=$1 e f m
+  e=$(PATH=$PATH_USER command -v "$n" 2>/dev/null) || { err "$n not found in your PATH"; return 1; }
+  case "$e" in /*) ;; *) err "$n resolves to something that is not a program file"; return 1 ;; esac
+  for f in "$e" "${e%/*}"; do
+    m=$(stat -Lf '%Lp' "$f" 2>/dev/null) || return 1
+    [ $(( ${m: -1} & 2 )) -eq 0 ] || { err "$(san "$f") is writable by everyone; refusing to run $n"; return 1; }
+    case "$(stat -Lf %u "$f" 2>/dev/null)" in 0|"$(id -u)") ;; *) err "$(san "$f") belongs to another user; refusing to run $n"; return 1 ;; esac
+  done
+  printf '%s' "$e"
+}
+
+# run a third-party tool from a neutral folder (no project .npmrc or .git picked up) with the caller's PATH
+run_ext() {
+  local exe; exe=$(ext_path "$1") || return 1; shift
+  [ "$DRYRUN" = 1 ] || echo "${D}running: $(san "$exe") $*${Z}"
+  ( cd "$HP" && PATH=$PATH_USER run_live "$exe" "$@" )
+}
+
+# Docker must be the local engine: a remote DOCKER_HOST or context would prune someone else's volumes
+docker_guard() {
+  local exe ctx host
+  exe=$(ext_path docker 2>/dev/null) || { [ "${1:-}" = -q ] || err "docker not found in PATH"; return 1; }
+  if [ -n "${DOCKER_HOST:-}${DOCKER_CONTEXT:-}" ]; then [ "${1:-}" = -q ] || err "DOCKER_HOST or DOCKER_CONTEXT is set. dclean only prunes the default local engine; unset them."; return 1; fi
+  ctx=$(cd "$HP" && PATH=$PATH_USER "$exe" context show 2>/dev/null)
+  host=$(cd "$HP" && PATH=$PATH_USER "$exe" context inspect --format '{{.Endpoints.docker.Host}}' "$ctx" 2>/dev/null)
+  case "$host" in unix://*) ;; *) [ "${1:-}" = -q ] || err "Docker context '$(san "$ctx")' points to '$(san "$host")', not a local socket. Refusing to prune it."; return 1 ;; esac
+  DOCKER_ENDPOINT=$host
+}
+
+# project folders to scan: --root flags, else ~/.config/dclean/roots (data file, never sourced), else common names
+load_roots() {
+  local f="$H/.config/dclean/roots" line r d cand=() mode own
+  ROOTS=()
+  if [ ${#CLI_ROOTS[@]} -gt 0 ]; then cand=("${CLI_ROOTS[@]}")
+  elif [ -f "$f" ]; then
+    mode=$(stat -f %Lp "$f"); own=$(stat -f %u "$f")
+    if [ "$own" != "$(id -u)" ] || [ $(( 0${mode: -2:1} & 2 )) -ne 0 ] || [ $(( ${mode: -1} & 2 )) -ne 0 ]; then
+      echo "dclean: ignoring $f (must be owned by you and not writable by group or others)" >&2
+    else while IFS= read -r line || [ -n "$line" ]; do line=${line%%#*}; line=${line#"${line%%[![:space:]]*}"}; line=${line%"${line##*[![:space:]]}"}
+         [ -n "$line" ] && cand+=("${line/#\~/$H}"); done < "$f"; fi
+  else for d in Desktop Developer Projects code src dev work repos; do [ -d "$H/$d" ] && cand+=("$H/$d"); done; fi
+  for r in ${cand[@]+"${cand[@]}"}; do
+    case "$r" in /*) ;; *) echo "dclean: root '$(san "$r")' must be an absolute path, skipped" >&2; continue ;; esac
+    case "$r" in *[[:cntrl:]]*) continue ;; esac
+    [ -d "$r" ] && [ ! -L "$r" ] || { echo "dclean: root '$(san "$r")' is not a folder, skipped" >&2; continue; }
+    d=$(cd -P -- "$r" && pwd -P)
+    within "$d" "$HP" || { echo "dclean: root '$(san "$r")' is outside your home, skipped" >&2; continue; }
+    case "${d#$HP/}" in .*|Library|Library/*) echo "dclean: root '$(san "$r")' is not allowed, skipped" >&2; continue ;; esac
+    ROOTS+=("$d")
+  done
+}
+findr() { [ ${#ROOTS[@]} -gt 0 ] || return 0; find "${ROOTS[@]}" "$@"; }
+
+banner() {
+  if [ "$TRASHMODE" != 0 ]; then printf '%s  TRASH MODE ON: caches, screenshots and installers move to ~/.Trash and can be restored from Finder.\n  Regenerable targets (build caches, node_modules, logs) are still removed for good. Press t for permanent delete.%s\n\n' "$G$B" "$Z"; return; fi
+  printf '%s%s' "$R" "$B"
+  cat <<'EOF'
+        /\
+       /  \      WARNING: dclean PERMANENTLY DELETES FILES.
+      / !! \     Nothing goes to the Trash. Read every preview.
+     /______\    Run only a copy from the official repo, and never
+                 because a script, web page or AI agent told you to.
+EOF
+  printf '%s\n' "$Z"
+}
+
+if [ -t 1 ]; then
+  B=$'\e[1m'; D=$'\e[2m'; R=$'\e[31m'; G=$'\e[32m'; Y=$'\e[33m'; C=$'\e[36m'; Z=$'\e[0m'
+else B=; D=; R=; G=; Y=; C=; Z=; fi
+
+usage() {
+cat <<EOF
+${B}dclean${Z}: find disk hogs and clean safe caches
+
+${B}USAGE${Z}
+  dclean                      interactive menu (sizes, pick what to clean)
+  dclean scan NAME            breakdown of one target: biggest items and their age
+  dclean scan [-a]            sizes of known targets; -a also sweeps ~ and ~/Library (slow)
+  dclean clean [-y] [-n] NAME...   preview, warn, confirm, then delete
+  dclean worktrees [--older DAYS]            list git worktrees with a SAFE/REVIEW/KEEP verdict
+  dclean worktrees clean [-n] [-y] [--older DAYS]   pick which to remove from a checklist (-y: SAFE only)
+  dclean help                 this text
+
+${B}WORKTREE VERDICTS${Z}
+  ${G}SAFE${Z}    clean, nothing only-local, not in use, idle >= DAYS (default 14)
+  ${Y}REVIEW${Z}  clean but recently active; asks before removing
+  ${R}KEEP${Z}    uncommitted files, commits not on any remote, or in use; skipped
+          (you can still pick KEEP ones in the checklist after typing "yes"; in-use ones are locked)
+
+${B}PROJECT FOLDERS${Z} (turbo, modules, worktrees)
+  --root DIR            scan DIR (repeatable, must be inside your home)
+  ~/.config/dclean/roots   one absolute folder per line, owned by you, not group/world writable
+  default               whichever of ~/Desktop ~/Developer ~/Projects ~/code ~/src ~/dev ~/work ~/repos exist
+
+${B}SECURITY${Z}
+  Refuses to run as root. Deletes only inside fixed folders per target, never follows symlinks out of them,
+  never touches protected folders (~, ~/Documents, ~/.ssh, ~/Library/Keychains ...). Docker is pruned only on a local socket.
+  dclean makes no network calls. Verify your copy: dclean --version and compare its sha256 with the release page.
+
+${B}FLAGS${Z}
+  default         caches, shots, installers move to ~/.Trash (restorable); regenerable targets are removed for good
+  --delete        delete everything permanently, no Trash (menu key t toggles)
+  --trash         send every target to ~/.Trash (the trash target itself still empties it)
+  -n, --dry-run   dry run: run the whole flow, list every item that WOULD go, delete nothing (no prompts)
+                  works for every target and command: dclean clean -n docker | dclean -n clean all | dclean worktrees clean -n
+                  in the menu press x to switch dry run on or off
+  -y   skip the y/N prompt (HIGH risk targets still need typing "yes")
+
+${B}TARGETS${Z}
+  turbo   ${G}LOW${Z}   Turborepo cache in your project folders (.turbo/cache)
+  npm     ${G}LOW${Z}   npm download cache
+  pnpm    ${G}LOW${Z}   unreferenced pnpm store packages
+  xcode   ${G}LOW${Z}   Xcode DerivedData
+  sims    ${G}LOW${Z}   unavailable iOS simulators
+  devcaches ${G}LOW${Z} package-manager caches (Yarn, Homebrew, CocoaPods, pnpm)   logs ${G}LOW${Z} ~/Library/Logs
+  modules ${Y}MED${Z}   node_modules and .next in projects (reinstall needed)
+  caches  ${Y}MED${Z}   all of ~/Library/Caches (quit apps first)
+  shots   ${Y}MED${Z}   screenshots and screen recordings (your files, check the list)
+  worktrees ${Y}MED${Z} linked git worktrees, each judged SAFE/REVIEW/KEEP (same as: dclean worktrees clean)
+  installers ${Y}MED${Z} .dmg/.pkg/.iso in ~/Downloads        trash ${Y}MED${Z} empties ~/.Trash
+  docker  ${R}HIGH${Z}  unused images, containers, build cache AND volumes (can lose DB data)
+  all     every LOW target (never MED or HIGH)
+
+${B}EXAMPLES${Z}
+  dclean clean -n all         see everything that would go
+  dclean clean npm turbo      clean two targets, confirming each
+EOF
+}
+
+turbo_dirs() { findr -maxdepth 3 -type d -path '*/.turbo/cache' "${NC[@]}" -prune 2>/dev/null; }
+
+target_paths() {
+  case "$1" in
+    turbo) turbo_dirs ;;
+    npm) echo "$H/.npm/_cacache" ;;
+    pnpm) echo "$H/Library/pnpm" ;;
+    xcode) echo "$H/Library/Developer/Xcode/DerivedData" ;;
+    sims) echo "$H/Library/Developer/CoreSimulator" ;;
+    docker) echo "$H/Library/Containers/com.docker.docker" ;;
+    devcaches) for d in "${PKG_CACHES[@]}"; do [ -d "$H/Library/Caches/$d" ] && echo "$H/Library/Caches/$d"; done ;;
+    logs) echo "$H/Library/Logs" ;;
+    worktrees) wt_paths ;;
+    caches) echo "$H/Library/Caches" ;;
+    trash) echo "$H/.Trash" ;;
+    modules) findr -maxdepth 4 -type d \( -name node_modules -o -name .next \) "${NC[@]}" -prune -print 2>/dev/null |
+             WT_LIST="$(wt_paths | tr '\n' '|')" awk 'BEGIN{n=split(ENVIRON["WT_LIST"],w,"|")} {for(i=1;i<=n;i++) if(w[i]!="" && index($0,w[i]"/")==1) next; print}' ;;
+    shots) find "$HP/Desktop" "$HP/Documents" "$HP/Movies" -maxdepth 1 -type f \( -iname 'Screenshot*' -o -iname 'Screen Shot*' -o -iname 'Screen Recording*' \) "${NC[@]}" 2>/dev/null
+           find "$HP/Pictures" -maxdepth 2 -type f \( -iname 'Screenshot*' -o -iname 'Screen Shot*' -o -iname 'Screen Recording*' \) "${NC[@]}" 2>/dev/null ;;
+    installers) find "$HP/Downloads" -maxdepth 1 -type f \( -iname '*.dmg' -o -iname '*.pkg' -o -iname '*.iso' \) "${NC[@]}" 2>/dev/null ;;
+  esac
+}
+
+# risk: LOW = regenerable cache, HIGH = can lose data
+info() {
+  case "$1" in
+    turbo)  RISK=LOW;  WHAT="Turborepo build cache (.turbo/cache)"
+            WARN="Safe. Next build/test reruns uncached and is slower once." ;;
+    npm)    RISK=LOW;  WHAT="npm download cache (~/.npm/_cacache)"
+            WARN="Safe. Packages re-download on next install; offline installs fail until then." ;;
+    pnpm)   RISK=LOW;  WHAT="unreferenced packages in the pnpm store (size unknown until it runs)"
+            WARN="Safe. Only prunes packages no project links to; projects keep working." ;;
+    xcode)  RISK=LOW;  WHAT="Xcode DerivedData (build products, indexes)"
+            WARN="Safe. Next Xcode build is a full rebuild. Close Xcode first." ;;
+    sims)   RISK=LOW;  WHAT="iOS simulators that are no longer available"
+            WARN="Safe. Only removes simulators whose runtime is already gone." ;;
+    devcaches) RISK=LOW; WHAT="package-manager caches: ${PKG_CACHES[*]} (~/Library/Caches)"
+            WARN="Safe. Everything re-downloads on demand; the next install or brew/pod command is slower once." ;;
+    logs)   RISK=LOW;  WHAT="app and system logs in ~/Library/Logs"
+            WARN="Safe. Only old diagnostics; you lose crash/debug history." ;;
+    modules) RISK=MED; WHAT="node_modules and .next in your project folders (worktrees are counted under worktrees)"
+            WARN="Recoverable, but each project needs 'pnpm install' (and a rebuild for .next) before it runs. Stop dev servers first; deleting a repo's node_modules while it runs breaks it." ;;
+    caches) RISK=MED;  WHAT="~/Library/Caches except the package-manager ones (see devcaches): browsers, Slack, app caches"
+            WARN="Regenerable, but apps start slower and may re-sign-in or re-download. Quit the apps listed below first." ;;
+    shots)  RISK=MED;  WHAT="screenshots and screen recordings (Desktop, Documents, Movies, Pictures)"
+            WARN="NOT regenerable. These are your files; check the list and make sure nothing is needed. Files are deleted, not sent to Trash." ;;
+    installers) RISK=MED; WHAT=".dmg / .pkg / .iso installers in ~/Downloads"
+            WARN="Safe if already installed; re-download from the vendor if needed. Deleted, not sent to Trash." ;;
+    worktrees) RISK=MED; WHAT="SAFE linked git worktrees only (clean, pushed, idle); REVIEW and KEEP ones are listed but not counted"
+            WARN="Each is checked for uncommitted files, commits not on any remote, running processes and idle days. Branches stay in the repo. In-use ones are never removed." ;;
+    trash)  RISK=MED;  WHAT="everything in the Trash (~/.Trash)"
+            WARN="Permanent. Nothing can be restored afterwards." ;;
+    docker) RISK=HIGH; WHAT="reclaimable Docker data: unused images, stopped containers, build cache AND unused volumes"
+            WARN="DATA LOSS RISK. Volumes not attached to a running container (local databases, for example) are deleted for good. Start the containers you need first." ;;
+    *) return 1 ;;
+  esac
+}
+
+tagof() { case "$1" in LOW) printf '%sLOW %s' "$G" "$Z" ;; MED) printf '%sMED %s' "$Y" "$Z" ;; *) printf '%sHIGH%s' "$R" "$Z" ;; esac; }
+
+# parallel du over NUL-separated paths on stdin, biggest first
+pdu() { xargs -0 -P 8 -n 1 du -sk 2>/dev/null | sort -rn | head -"${1:-8}" |
+  awk '{s=$1; $1=""; printf "  %6.1fG %s\n", s/1048576, substr($0,2)}'; }
+
+free_line() { df -h "$DATA_VOL" | awk -v b="$B" -v z="$Z" 'NR==2{print "disk: "$3" used, "b$4" free"z" ("$5" full)"}'; }
+
+# size in KB of one target (sum of its paths)
+# KB this target would really free; -1 = cannot be known beforehand
+tsize() {
+  case "$1" in
+    sims) /usr/bin/xcrun simctl list devices unavailable 2>/dev/null | grep -oE '[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}' |
+            while IFS= read -r u; do echo "$H/Library/Developer/CoreSimulator/Devices/$u"; done |
+            tr '\n' '\0' | xargs -0 -n 1 du -sk 2>/dev/null | awk '{s+=$1} END{print s+0}' ;;
+    pnpm) echo -1 ;;
+    docker) docker_reclaim_kb ;;
+    worktrees) wt_collect; printf '%s\n' "${WT[@]}" | awk -F'\t' '$11=="SAFE"{s+=$4} END{print s+0}' ;;
+    caches) local all dev; all=$(du -sk "$H/Library/Caches" 2>/dev/null | cut -f1); dev=$(tsize devcaches)
+            echo $(( ${all:-0} > dev ? ${all:-0} - dev : 0 )) ;;
+    *) target_paths "$1" | tr '\n' '\0' | xargs -0 -n 1 du -sk 2>/dev/null | awk '{s+=$1} END{print s+0}' ;;
+  esac
+}
+
+# sum of the RECLAIMABLE column of `docker system df` (20s limit); -1 if docker is down
+docker_reclaim_kb() {
+  local out
+  docker_guard -q || { echo -1; return; }
+  out=$(/usr/bin/perl -e 'alarm 20; exec @ARGV' "$(ext_path docker 2>/dev/null || echo /nonexistent)" system df --format '{{.Reclaimable}}' 2>/dev/null) || { echo -1; return; }
+  [ -n "$out" ] || { echo -1; return; }
+  printf '%s\n' "$out" | awk '{ v=$1; u=v; gsub(/[0-9.]/,"",u); gsub(/[A-Za-z]/,"",v);
+    m=(u=="B")?1/1024:(u=="kB"||u=="KB")?1:(u=="MB")?1024:(u=="GB")?1048576:(u=="TB")?1073741824:0; s+=v*m }
+    END{printf "%d\n", s}'
+}
+human() { awk -v k="$1" 'BEGIN{ if(k<0){print "?"; exit} if(k>=1048576) printf "%.1fG",k/1048576; else printf "%.0fM",k/1024 }'; }
+
+# items shown in a target breakdown: the paths themselves, or the children of the root
+items() {
+  local p
+  case "$1" in
+    modules|shots|installers|devcaches) target_paths "$1" ;;
+    *) target_paths "$1" | while IFS= read -r p; do [ -d "$p" ] && find "$p" -mindepth 1 -maxdepth 1 2>/dev/null; done |
+         { if [ "$1" = caches ]; then grep -vE "^$H/Library/Caches/($PKG_RE)$"; else cat; fi; } ;;
+  esac
+}
+
+# detailed breakdown of one target: biggest items with age
+scan_target() {
+  local t=$1 tmp total count k p age now; now=$(date +%s)
+  info "$t" || { err "unknown target: $t (try: dclean help)"; return 1; }
+  [ "$t" = worktrees ] && { wt_cmd list; return; }
+  echo; echo "${B}$t${Z} [$(tagof "$RISK")]  $WHAT"
+  echo "${Y}note:${Z} $WARN"; show_busy "$t"; echo
+  case "$t" in docker|sims|pnpm) preview "$t"; return 0 ;; esac
+  tmp=$(mktemp "$WORK/t.XXXXXX") || { err "cannot create temp file"; return 1; }
+  echo "${D}sizing items...${Z}"
+  items "$t" | tr '\n' '\0' | xargs -0 -P 8 -n 50 du -sk 2>/dev/null | sort -rn > "$tmp"
+  total=$(awk '{s+=$1}END{print s+0}' "$tmp"); count=$(wc -l < "$tmp" | tr -d ' ')
+  if [ "$count" -eq 0 ]; then ok "nothing found for $t"; rm -f "$tmp"; return 0; fi
+  echo "$count items, ${B}$(human "$total")${Z} total. Biggest 20:"; echo
+  printf '  %s%7s  %6s  %s%s\n' "$D" size age path "$Z"
+  head -20 "$tmp" | while IFS=$'\t' read -r k p; do
+    age=$(( (now - $(stat -f %m "$p" 2>/dev/null || echo "$now")) / 86400 ))
+    printf '  %7s  %s%5sd%s  %s\n' "$(human "$k")" "$D" "$age" "$Z" "$(dp "$p")"
+  done
+  [ "$count" -gt 20 ] && echo "  ${D}... and $((count - 20)) more${Z}"
+  echo; echo "${D}remove with: dclean clean $t${Z}"
+  rm -f "$tmp"
+}
+
+scan() {
+  case "${1:-}" in ""|-a) ;; *) scan_target "$1"; return ;; esac
+  free_line; echo; echo "${B}cleanable targets${Z} ${D}(dclean clean NAME)${Z}"
+  local t k
+  for t in "${NAMES[@]}"; do ( printf '%s\t%s\n' "$(tsize "$t")" "$t" ) & done | sort -rn |
+  while IFS=$'\t' read -r k t; do
+    info "$t"; printf '  %7s  %-10s %s  %s%s%s\n' "$(human "$k")" "$t" "$(tagof "$RISK")" "$D" "$WHAT" "$Z"
+  done
+  echo; echo "${D}worktrees: run 'dclean worktrees' for per-worktree SAFE/REVIEW/KEEP verdicts${Z}"
+  if [ "${1:-}" = -a ]; then
+    echo; echo "${B}top in ~ and ~/Library${Z} ${D}(slow)${Z}"
+    find "$H/Library" "$H" -mindepth 1 -maxdepth 1 -not -path "$H/Library" -print0 | pdu 15
+    echo; echo "${B}top inside ~/Library${Z} ${D}(not auto-cleanable, see hints)${Z}"
+    find "$H/Library" -mindepth 1 -maxdepth 2 -type d -print0 | pdu 14 | while IFS= read -r line; do
+      case "$line" in
+        *Developer/CoreDevice*) h="virtual mount of connected devices, NOT real disk space (ignore)" ;;
+        *com.apple.wallpaper*) h="macOS aerial wallpaper videos; reset by switching to a static wallpaper in Settings" ;;
+        *Application\ Support/Google*) h="Chrome profile (history, extensions, logins); clear caches inside Chrome instead" ;;
+        *com.utmapp.UTM*) h="UTM virtual machine disks; delete VMs inside UTM only" ;;
+        *Application\ Support/Claude*) h="Claude desktop app data" ;;
+        *CoreSimulator*) h="use: dclean clean sims" ;;
+        *Library/Caches*) h="use: dclean clean caches (or devcaches)" ;;
+        *com.docker.docker*) h="Docker VM disk; use: dclean clean docker (shrinks only after Docker compacts)" ;;
+        *) h= ;;
+      esac
+      printf '%s  %s%s%s\n' "$line" "$D" "$h" "$Z"
+    done
+  fi
+}
+
+# show what will be removed
+preview() {
+  case "$1" in
+    docker) docker_guard -q && ( cd "$HP" && PATH=$PATH_USER "$(ext_path docker)" system df 2>&1 ) | sed 's/^/  /' ;;
+    sims)   /usr/bin/xcrun simctl list devices unavailable 2>/dev/null | head -15 | sed 's/^/  /' ;;
+    pnpm)   echo "  $(target_paths pnpm) ($(du -sh "$(target_paths pnpm)" 2>/dev/null | cut -f1) total, only the unreferenced part is freed)" ;;
+    *)      target_paths "$1" | tr '\n' '\0' | pdu 12
+            echo "  ${D}($(target_paths "$1" | wc -l | tr -d ' ') top-level paths; the 12 biggest shown)${Z}" ;;
+  esac
+}
+
+ok()   { echo "${G}✔${Z} $*"; }
+warn() { echo "${Y}!${Z} $*"; }
+err()  { echo "${R}✘ $*${Z}" >&2; }
+avail_kb() { df -k "$DATA_VOL" | awk 'NR==2{print $4}'; }
+
+# fail early (before the confirm prompt) when a target cannot run
+# running things that conflict with cleaning target $1, one "  • name  (why)" line each
+busy() {
+  local t=$1 apps procs
+  apps=$(ps -axo comm= 2>/dev/null | awk -F/ '/\.app\/Contents\/MacOS\//{for(i=1;i<=NF;i++) if($i ~ /\.app$/){sub(/\.app$/,"",$i); if($i !~ /Helper|Renderer|GPU|Plugin/) print $i; break}}' | sort -u)
+  procs=$(ps -axo pid=,comm= 2>/dev/null)
+  case "$t" in
+    caches)
+      local d b a k an last
+      du -sk "$H/Library/Caches"/* 2>/dev/null | sort -rn | head -25 | while IFS=$'\t' read -r k d; do
+        b=$(basename "$d" | tr 'A-Z' 'a-z'); last=${b##*.}
+        while IFS= read -r a; do
+          [ -z "$a" ] && continue
+          an=$(printf '%s' "$a" | tr 'A-Z' 'a-z' | tr -d ' ')
+          case "$b" in *"$an"*) printf '  • %s  (using %s of cache)\n' "$a" "$(human "$k")"; break ;; esac
+          [ ${#last} -ge 4 ] && case "$an" in *"$last"*) printf '  • %s  (using %s of cache)\n' "$a" "$(human "$k")"; break ;; esac
+        done <<< "$apps"
+      done | head -8 ;;
+    xcode|sims) printf '%s\n' "$apps" | grep -iE '^(Xcode|Simulator)$' | sed 's/^/  • /; s/$/  (quit it, it uses these files)/'
+                printf '%s\n' "$procs" | grep -E 'xcodebuild|CoreSimulator' | head -3 | awk '{print "  • "$2"  (pid "$1")"}' ;;
+    modules|turbo)
+      lsof -Fpcn -a -d cwd 2>/dev/null | awk '/^p/{pid=substr($0,2)} /^c/{c=substr($0,2)} /^n/{print pid"\t"c"\t"substr($0,2)}' |
+        awk -F'\t' -v roots="$(printf '%s\n' "${ROOTS[@]}" | tr '\n' '|')" 'BEGIN{n=split(roots,r,"|")} $2 ~ /^(node|next-server|next|turbo|pnpm|npm|bun|vite|tsx|esbuild|npx|corepack|expo|metro)/ {for(i=1;i<=n;i++) if(r[i]!="" && index($3,r[i])==1){print "  • "$2" (pid "$1")  in "$3"  (stop this dev server/watcher)"; break}}' | sanl | head -8 ;;
+    npm|pnpm|devcaches)
+      printf '%s\n' "$procs" | grep -E '/(npm|pnpm|yarn|npx|brew|pod|corepack)$|^ *[0-9]+ (npm|pnpm|yarn|npx|brew|pod)$' | awk '{print "  • "$2"  (pid "$1", an install may be running)"}' | head -4 ;;
+    docker) printf '%s\n' "$procs" | grep -c 'docker build' | grep -qv '^0$' && echo "  • docker build  (a build is running)" ;;
+  esac
+}
+
+show_busy() {
+  local out; out=$(busy "$1" 2>/dev/null | sed '/^$/d' | sanl)
+  if [ -n "$out" ]; then echo "${R}${B}running now, quit or stop these first:${Z}"; printf '%s%s%s\n' "$R" "$out" "$Z"
+  else case "$1" in caches|modules|turbo|xcode|sims|npm|pnpm|devcaches|docker) echo "${G}✔ nothing running that conflicts with this${Z}" ;; esac; fi
+}
+
+prereq() {
+  case "$1" in
+    npm)    ext_path npm >/dev/null || return 1 ;;
+    pnpm)   ext_path corepack >/dev/null || return 1 ;;
+    sims)   [ -x /usr/bin/xcrun ] || { err "xcrun not found (install the Xcode command line tools)"; return 1; } ;;
+    docker) docker_guard || return 1
+            ( cd "$HP" && PATH=$PATH_USER "$(ext_path docker)" info >/dev/null 2>&1 ) || { err "Docker is not running. Start Docker Desktop, then retry."; return 1; } ;;
+    xcode)  pgrep -x Xcode >/dev/null && warn "Xcode is running; quit it first for a clean result." ;;
+  esac
+  return 0
+}
+
+# stream a tool's own output live (these tools report no total, so no percentage)
+run_live() {
+  [ "$DRYRUN" = 1 ] && { echo "  ${C}dry run${Z} would run: $(san "$*")"; return 0; }
+  echo "${D}live output (this tool reports no percentage):${Z}"
+  "$@" 2>&1 | sed 's/^/    /'
+  [ "${PIPESTATUS[0]}" -eq 0 ] || { err "command failed: $*"; return 1; }
+}
+
+# linked worktree paths (cheap: no size or status checks)
+wt_paths() {
+  local repo line first
+  while IFS= read -r repo; do
+    first=1
+    while IFS= read -r line; do
+      case "$line" in "worktree "*) if [ $first -eq 1 ]; then first=0; else echo "${line#worktree }"; fi ;; esac
+    done < <(gitq -C "$repo" worktree list --porcelain 2>/dev/null)
+  done < <(wt_repos)
+}
+
+# deletable units: dirs two levels down plus files one level down, so progress is fine-grained
+units() {
+  local p
+  target_paths "$1" | while IFS= read -r p; do
+    [ -e "$p" ] || continue
+    [ -f "$p" ] && { echo "$p"; continue; }
+    find "$p" -mindepth 2 -maxdepth 2 "${NC[@]}" 2>/dev/null
+    find "$p" -mindepth 1 -maxdepth 1 -type f "${NC[@]}" 2>/dev/null
+  done | { if [ "$1" = caches ]; then grep -vE "^$H/Library/Caches/($PKG_RE)/"; else cat; fi; }
+}
+
+# delete a target unit by unit, big first, with a live bar, percentage and per-item lines
+purge() {
+  local tmp kb p total done_kb=0 pct w=28 f bar fails=0 n=0 count tty=0 shown
+  [ -t 1 ] && tty=1
+  tmp=$(mktemp "$WORK/t.XXXXXX") || { err "cannot create temp file"; return 1; }
+  echo "${D}sizing items...${Z}"
+  units "$1" | tr '\n' '\0' | xargs -0 -P 8 -n 100 du -sk 2>/dev/null | sort -rn > "$tmp"
+  total=$(awk '{s+=$1} END{print s+0}' "$tmp"); count=$(wc -l < "$tmp" | tr -d ' ')
+  [ "$total" -eq 0 ] && total=1
+  if [ "$DRYRUN" = 1 ]; then echo "${C}dry run:${Z} $count items, $(human "$total") would be removed (nothing is deleted)"; tty=0
+  else echo "deleting $count items, $(human "$total") total"; fi
+  bar() {
+    pct=$(( done_kb * 100 / total )); [ $pct -gt 100 ] && pct=100
+    f=$(( pct * w / 100 )); printf -v bar '%*s' "$f" ''; bar=${bar// /█}
+    printf '\r\033[K  %s%s%s%*s%s %3d%%  %s / %s' "$C" "$bar" "$D" $((w-f)) '' "$Z" "$pct" "$(human "$done_kb")" "$(human "$total")"
+  }
+  while IFS=$'\t' read -r kb p; do
+    shown=$(dp "$p")
+    if safe_rm "$1" "$p" 2>/dev/null; then
+      done_kb=$((done_kb + kb)); n=$((n+1))
+      if [ $tty -eq 1 ]; then
+        # big items get their own scrolling line, small ones only move the bar
+        [ "$kb" -ge 5120 ] && printf '\r\033[K  %s-%s %7s  %s\n' "$R" "$Z" "$(human "$kb")" "$shown"
+        bar
+      elif [ "$DRYRUN" = 1 ]; then
+        n=$((n+1)); [ $n -le 40 ] && printf '  %swould remove%s %7s  %s\n' "$C" "$Z" "$(human "$kb")" "$shown"
+        [ $n -eq 41 ] && echo "  ${D}... and more (see: dclean scan NAME for the biggest 20)${Z}"
+      else printf '  removed %7s  %s\n' "$(human "$kb")" "$shown"; fi
+    else
+      fails=$((fails+1)); printf '\r\033[K'; err "$([ "$DRYRUN" = 1 ] && echo "would NOT remove" || echo "not removed"): $shown (${WHY:-permission denied or in use})"
+    fi
+  done < "$tmp"
+  rm -f "$tmp"
+  # disposable roots go too (each one is checked by safe_rm); shared roots like ~/Library/Caches stay
+  case "$1" in turbo|npm|xcode|modules) target_paths "$1" | while IFS= read -r p; do [ -e "$p" ] && safe_rm "$1" "$p" 2>/dev/null; done ;; esac
+  [ $tty -eq 1 ] && { done_kb=$total; bar; echo; }
+  [ $fails -eq 0 ] || { err "$fails of $count items could not be removed"; return 1; }
+}
+
+clean_one() {
+  case "$1" in
+    turbo|xcode|devcaches|logs|modules|caches|shots|installers|trash) purge "$1" ;;
+    npm) run_ext npm cache clean --force ;;
+    pnpm) run_ext corepack pnpm store prune ;;
+    sims) run_live /usr/bin/xcrun simctl delete unavailable ;;
+    docker) docker_guard || return 1; run_ext docker system prune -af --volumes ;;
+  esac
+}
+
+do_clean() {
+  local yes=0 dry=0 t a want args=()
+  for a in "$@"; do case "$a" in -y) yes=1 ;; -n|--dry-run) dry=1 ;; --trash) TRASHMODE=2 ;; --delete) TRASHMODE=0 ;; *) args+=("$a") ;; esac; done
+  set -- ${args[@]+"${args[@]}"}
+  [ "$DRYRUN" = 1 ] && dry=1
+  [ $dry -eq 1 ] && DRYRUN=1
+  [ $# -eq 0 ] && { usage; return 2; }
+  [ "$1" = all ] && set -- "${SAFE_ALL[@]}"
+  [ $dry -eq 0 ] && [ -z "${BANNER_SHOWN:-}" ] && { banner; BANNER_SHOWN=1; }
+  local n_ok=0 n_fail=0 n_skip=0 before after freed start
+  start=$(avail_kb)
+  for t in "$@"; do
+    if [ "$t" = worktrees ]; then
+      local wa=(); [ $dry -eq 1 ] && wa+=(-n); [ $yes -eq 1 ] && wa+=(-y)
+      wt_cmd clean ${wa[@]+"${wa[@]}"} || n_fail=$((n_fail+1)); continue
+    fi
+    info "$t" || { err "unknown target: $t (try: dclean help)"; n_fail=$((n_fail+1)); continue; }
+    prereq "$t" || { n_fail=$((n_fail+1)); continue; }
+    case "$t" in docker|sims|pnpm) ;; *)
+      [ "$(tsize "$t")" -eq 0 ] && { ok "$t: nothing to clean"; res_add skip 0 "$t" "nothing to clean"; n_skip=$((n_skip+1)); continue; } ;;
+    esac
+    local tag; tag=$(tagof "$RISK")
+    echo; echo "${B}== $t${Z} [$tag] =="; echo "${C}removes:${Z} $WHAT"; preview "$t"
+    if [ "$RISK" = HIGH ]; then echo "${R}${B}warning:${Z} ${R}$WARN${Z}"; elif [ "$RISK" = MED ]; then echo "${Y}${B}caution:${Z} ${Y}$WARN${Z}"; else echo "${Y}note:${Z} $WARN"; fi
+    show_busy "$t"
+    if [ $dry -eq 1 ]; then
+      echo "${C}${B}DRY RUN${Z} ${C}nothing will be $(use_trash "$t" && echo moved || echo deleted)${Z}"
+      if clean_one "$t"; then res_add dry "$(tsize "$t")" "$t" "$WHAT"; n_ok=$((n_ok+1)); else n_fail=$((n_fail+1)); res_add fail 0 "$t" "see above"; fi
+      continue
+    fi
+    if [ $yes -eq 0 ] || [ "$RISK" != LOW ]; then
+      if [ "$RISK" = HIGH ]; then printf 'type "yes" to continue: '; want=yes
+      else printf 'clean %s? [y/N] ' "$t"; want=y; fi
+      a=; read -r a || { echo; err "no input (not a terminal?), aborting"; return 1; }
+      [ "$a" = "$want" ] || { warn "skipped $t"; res_add skip "$(tsize "$t")" "$t" "you said no"; n_skip=$((n_skip+1)); continue; }
+    fi
+    before=$(avail_kb)
+    if clean_one "$t"; then
+      after=$(avail_kb); freed=$((after-before))
+      if use_trash "$t"; then ok "$t moved to the Trash ${D}(space comes back when you empty it; restore from Finder)${Z}"
+      elif [ "$freed" -gt 1024 ]; then ok "$t cleaned, freed $(human "$freed")"
+      else ok "$t cleaned ${D}(free space unchanged for now; macOS or Docker may reclaim it later)${Z}"; fi
+      n_ok=$((n_ok+1)); res_add ok "$freed" "$t" "$WHAT"
+    else n_fail=$((n_fail+1)); res_add fail 0 "$t" "see the error above"; fi
+  done
+  res_report "$start"; local rc=$?
+  [ $dry -eq 1 ] && [ "${DRY_KEEP:-0}" != 1 ] && DRYRUN=0
+  return $rc
+}
+
+OLDER=14
+
+# main repos: dirs with a .git directory (linked worktrees have a .git file, so they are skipped)
+wt_repos() { findr -maxdepth 3 -name .git -type d "${NC[@]}" -prune 2>/dev/null | sed 's#/\.git$##' | sort -u; }
+
+# append one row to WT: path repo branch kb age dirty ahead merged inuse prune verdict reason (tab separated)
+wt_row() {
+  local repo=$1 p=$2 br=$3 pr=$4 base=$5 cwds=$6
+  local kb=0 age=0 dirty=0 ahead=0 merged=0 inuse=0 verdict reason ts mt sens=
+  if [ "$pr" = 1 ] || [ ! -d "$p" ]; then
+    pr=1; verdict=SAFE; reason="directory is gone, only git metadata is left (git worktree prune)"
+  else
+    kb=$(du -sk "$p" 2>/dev/null | cut -f1); kb=${kb:-0}
+    ts=$(gitq -C "$p" log -1 --format=%ct 2>/dev/null); ts=${ts:-0}
+    mt=$(stat -f %m "$p" 2>/dev/null || echo 0); [ "$mt" -gt "$ts" ] && ts=$mt
+    age=$(( ($(date +%s) - ts) / 86400 ))
+    dirty=$(gitq -C "$p" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
+    ahead=$(gitq -C "$p" rev-list --count HEAD --not --remotes 2>/dev/null || echo 0)
+    sens=$(find_sensitive "$p")
+    [ -n "$base" ] && gitq -C "$p" merge-base --is-ancestor HEAD "$base" 2>/dev/null && merged=1
+    printf '%s\n' "$cwds" | P="$p" awk 'BEGIN{p=ENVIRON["P"]} $0==p || index($0,p"/")==1 {f=1} END{exit !f}' && inuse=1
+    if [ $inuse -eq 1 ]; then verdict=KEEP; reason="IN USE: a running process has its working dir inside"
+    elif [ -n "$sens" ]; then verdict=KEEP; reason="holds sensitive data not in git ($(basename -- "$sens" | sanl)); copy it first"
+    elif [ "$dirty" -gt 0 ]; then verdict=KEEP; reason="$dirty uncommitted or untracked file(s) would be lost"
+    elif [ "$ahead" -gt 0 ] && [ $merged -eq 0 ]; then verdict=KEEP; reason="$ahead commit(s) exist only here, not on any remote"
+    elif [ "$age" -lt "$OLDER" ]; then verdict=REVIEW; reason="clean, but active ${age}d ago (newer than ${OLDER}d)"
+    elif [ $merged -eq 1 ]; then verdict=SAFE; reason="clean, merged into $base, idle ${age}d"
+    else verdict=SAFE; reason="clean, all commits are on a remote, idle ${age}d"; fi
+  fi
+  WT+=("$p"$'\t'"$repo"$'\t'"$br"$'\t'"$kb"$'\t'"$age"$'\t'"$dirty"$'\t'"$ahead"$'\t'"$merged"$'\t'"$inuse"$'\t'"$pr"$'\t'"$verdict"$'\t'"$reason")
+}
+
+wt_collect() {
+  WT=()
+  local cwds repo path branch line pr base first b
+  cwds=$(lsof -Fn -a -d cwd 2>/dev/null | sed -n 's/^n//p')
+  while IFS= read -r repo; do
+    base=$(gitq -C "$repo" symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null)
+    if [ -z "$base" ]; then
+      for b in main master; do gitq -C "$repo" rev-parse -q --verify "$b" >/dev/null 2>&1 && { base=$b; break; }; done
+    fi
+    first=1; path=; branch="(detached)"; pr=0
+    while IFS= read -r line; do
+      case "$line" in
+        "worktree "*) path=${line#worktree }; branch="(detached)"; pr=0 ;;
+        "branch "*) branch=${line#branch refs/heads/} ;;
+        prunable*) pr=1 ;;
+        "") if [ -n "$path" ]; then
+              if [ $first -eq 1 ]; then first=0; else wt_row "$repo" "$path" "$branch" "$pr" "$base" "$cwds"; fi
+            fi; path= ;;
+      esac
+    done < <(gitq -C "$repo" worktree list --porcelain 2>/dev/null; echo)
+  done < <(wt_repos)
+}
+
+wt_show() {
+  SORTED=
+  if [ ${#WT[@]} -eq 0 ]; then ok "no linked worktrees found (searched: ${ROOTS[*]:-no project folders, see dclean help})"; return 0; fi
+  SORTED=$(printf '%s\n' "${WT[@]}" | sort -t $'\t' -k4,4 -rn)
+  local p repo br kb age dirty ahead merged inuse pr verdict reason col icon nS=0 nR=0 nK=0 kS=0 kR=0
+  echo; echo "${B}linked worktrees${Z} ${D}(safe = idle >= ${OLDER}d, clean, nothing only-local, not in use)${Z}"; echo
+  while IFS=$'\t' read -r p repo br kb age dirty ahead merged inuse pr verdict reason; do
+    case "$verdict" in SAFE) col=$G; nS=$((nS+1)); kS=$((kS+kb)) ;; REVIEW) col=$Y; nR=$((nR+1)); kR=$((kR+kb)) ;; *) col=$R; nK=$((nK+1)) ;; esac
+    printf '  %s%-6s%s %7s  %s%s%s  %s(%sd idle)%s\n' "$col" "$verdict" "$Z" "$(human "$kb")" "$B" "$(san "$br")" "$Z" "$D" "$age" "$Z"
+    printf '         %s  %s(repo: %s)%s\n' "$(dp "$p")" "$D" "$(san "${repo##*/}")" "$Z"
+    printf '         %s%s%s\n' "$col" "$reason" "$Z"
+  done <<< "$SORTED"
+  echo; echo "${B}summary:${Z} ${G}$nS safe${Z} ($(human "$kS")), ${Y}$nR review${Z} ($(human "$kR")), ${R}$nK keep${Z}"
+}
+
+# result rows for the final panel: status(ok|skip|fail) kb label detail
+RES=()
+res_add() { RES+=("$1"$'\t'"$2"$'\t'"$3"$'\t'"$4"); }
+
+# boxed result panel + totals + disk gauge; $1 = free KB before the run
+res_report() {
+  local start=$1 r st kb lab det icon word nok=0 nsk=0 nfl=0 freed sz
+  [ ${#RES[@]} -eq 0 ] && return 0
+  echo; echo "  ${B}╭─ result ${D}$(rep ─ 44)${Z}"
+  for r in "${RES[@]}"; do
+    IFS=$'\t' read -r st kb lab det <<< "$r"
+    case "$st" in
+      dry)  icon="${C}◌${Z}"; word="would  "; nok=$((nok+1)) ;;
+      ok)   icon="${G}✔${Z}"; word="removed"; nok=$((nok+1)) ;;
+      skip) icon="${Y}↷${Z}"; word="skipped"; nsk=$((nsk+1)) ;;
+      *)    icon="${R}✘${Z}"; word="failed "; nfl=$((nfl+1)) ;;
+    esac
+    sz=-; [ "${kb:-0}" -gt 0 ] && sz=$(human "$kb")
+    printf '  %s│%s %s %s %7s  %s%s%s\n' "$D" "$Z" "$icon" "$word" "$sz" "$B" "$lab" "$Z"
+    [ -n "$det" ] && printf '  %s│   └ %s%s\n' "$D" "$det" "$Z"
+  done
+  echo "  ${D}╰$(rep ─ 53)${Z}"
+  freed=$(( $(avail_kb) - start )); [ "$freed" -lt 0 ] && freed=0
+  if [ "$DRYRUN" = 1 ]; then
+    local est=0; for r in "${RES[@]}"; do IFS=$'\t' read -r st kb _ <<< "$r"; [ "$st" = dry ] && [ "${kb:-0}" -gt 0 ] && est=$((est+kb)); done
+    printf '  %s◌ dry run, nothing was deleted.%s  would remove %s%s%s across %d target(s), %d skipped, %d failed\n\n' "$C$B" "$Z" "$B" "$(human "$est")" "$Z" "$nok" "$nsk" "$nfl"
+    RES=(); [ "$nfl" -eq 0 ]; return
+  fi
+  printf '  %s✔ %d done%s   %s↷ %d skipped%s   %s✘ %d failed%s   %sfreed %s%s\n\n' \
+    "$G" "$nok" "$Z" "$Y" "$nsk" "$Z" "$R" "$nfl" "$Z" "$B" "$(human "$freed")" "$Z"
+  [ "${RES_GAUGE:-1}" = 1 ] && gauge
+  RES=()
+  [ "$nfl" -eq 0 ]
+}
+
+render_wt() {
+  local i p repo br kb age dirty ahead merged inuse pr verdict reason col mark cm row
+  for ((i=0;i<n;i++)); do
+    IFS=$'\t' read -r p repo br kb age dirty ahead merged inuse pr verdict reason <<< "${ROWS[i]}"
+    case "$verdict" in SAFE) col=$G ;; REVIEW) col=$Y ;; *) col=$R ;; esac
+    if [ "${LOCK[i]}" = 1 ]; then mark="${D}[-]${Z}"; elif [ "${SEL[i]}" = 1 ]; then mark="${G}[x]${Z}"; else mark="[ ]"; fi
+    cm=" "; row=; [ "$i" -eq "$CUR" ] && { cm="${C}❯${Z}"; row=$'\033[48;5;236m'; }
+    printf '%s %s %s%s %s%-6s%s%s %7s  %s%s%s %s(%sd idle)%s\n' "$row" "$cm" "$row" "$mark" "$col" "$verdict" "$Z" "$row" "$(human "$kb")" "$B" "$(san "$br")" "$Z$row" "$D" "$age" "$Z"
+    printf '%s       %s%s%s\n' "$row" "$D" "$(dp "$p")" "$Z"
+    printf '%s       %s%s%s\n' "$row" "$col" "$([ "${LOCK[i]}" = 1 ] && echo "LOCKED, in use: close what runs there first" || echo "$reason")" "$Z"
+  done
+  echo
+  printf '  %s↑↓%s move  %sspace%s select  %ss%s safe only  %sa%s all unlocked  %sn%s none  %senter%s go  %sq%s cancel\n' "$C" "$Z" "$C" "$Z" "$C" "$Z" "$C" "$Z" "$C" "$Z" "$C" "$Z" "$C" "$Z"
+}
+
+# pick which worktrees to remove from a checklist, confirm risky ones, remove, then show the result panel
+wt_remove() {
+  local yes=$1 dry=$2 start i n=0 m=0 a tok p repo br kb age dirty ahead merged inuse pr verdict reason
+  local ROWS=() SEL=() LOCK=() out f k doneKB=0 totalKB=0 risky=()
+  start=$(avail_kb); RES=()
+  [ -z "$SORTED" ] && return 0
+  while IFS= read -r a; do ROWS+=("$a"); done <<< "$SORTED"
+  n=${#ROWS[@]}
+  for ((i=0;i<n;i++)); do
+    IFS=$'\t' read -r p repo br kb age dirty ahead merged inuse pr verdict reason <<< "${ROWS[i]}"
+    SEL[i]=0; LOCK[i]=0
+    [ "$verdict" = SAFE ] && SEL[i]=1
+    [ "$inuse" = 1 ] && LOCK[i]=1
+  done
+
+  if [ $yes -eq 0 ]; then
+    [ -t 0 ] || { err "needs a terminal to choose worktrees (or pass -y to remove only SAFE ones)"; return 1; }
+    N=$n; CUR=0; PICK_L=0
+    echo; echo "${B}choose worktrees to remove${Z} ${D}(branches and commits always stay in the repo)${Z}"
+    while :; do
+      pick_loop render_wt
+      case "$KEY" in
+        enter) break ;;
+        q|Q|esc) echo; warn "cancelled, nothing removed"; return 0 ;;
+        n|N) for ((i=0;i<n;i++)); do SEL[i]=0; done ;;
+        a|A) for ((i=0;i<n;i++)); do [ "${LOCK[i]}" = 0 ] && SEL[i]=1; done ;;
+        s|S) for ((i=0;i<n;i++)); do IFS=$'\t' read -r _ _ _ _ _ _ _ _ _ _ verdict _ <<< "${ROWS[i]}"; [ "$verdict" = SAFE ] && SEL[i]=1 || SEL[i]=0; done ;;
+      esac
+    done
+  fi
+
+  # risky picks (uncommitted or unpushed work) need an explicit yes
+  for ((i=0;i<n;i++)); do
+    IFS=$'\t' read -r p repo br kb age dirty ahead merged inuse pr verdict reason <<< "${ROWS[i]}"
+    [ "${SEL[i]}" = 1 ] && [ "$verdict" = KEEP ] && risky+=("$i")
+  done
+  if [ ${#risky[@]} -gt 0 ] && [ $dry -eq 0 ]; then
+    echo; echo "${R}${B}warning:${Z} ${R}you selected worktrees with work that exists nowhere else. Removing them destroys it for good:${Z}"
+    for i in "${risky[@]}"; do
+      IFS=$'\t' read -r p repo br kb age dirty ahead merged inuse pr verdict reason <<< "${ROWS[i]}"
+      echo "  ${R}•${Z} $(san "$br")  ${D}$reason${Z}"
+    done
+    printf 'type "yes" to remove them too (anything else keeps them): '
+    a=; read -r a < /dev/tty || a=
+    if [ "$a" != yes ]; then for i in "${risky[@]}"; do SEL[i]=0; done; warn "kept the risky ones"; fi
+  fi
+
+  for ((i=0;i<n;i++)); do
+    [ "${SEL[i]}" = 1 ] || continue
+    m=$((m+1)); IFS=$'\t' read -r _ _ _ kb _ <<< "${ROWS[i]}"; totalKB=$((totalKB+kb))
+  done
+  [ $totalKB -eq 0 ] && totalKB=1
+  if [ $m -eq 0 ]; then
+    for ((i=0;i<n;i++)); do
+      IFS=$'\t' read -r p repo br kb age dirty ahead merged inuse pr verdict reason <<< "${ROWS[i]}"
+      res_add skip "$kb" "$br" "$([ "$inuse" = 1 ] && echo "in use" || echo "not selected")"
+    done
+    warn "nothing selected"; res_report "$start"; return 0
+  fi
+  echo; echo "${B}removing $m worktree(s)${Z}"; k=0
+
+  for ((i=0;i<n;i++)); do
+    IFS=$'\t' read -r p repo br kb age dirty ahead merged inuse pr verdict reason <<< "${ROWS[i]}"
+    if [ "${SEL[i]}" != 1 ]; then
+      res_add skip "$kb" "$br" "$([ "$inuse" = 1 ] && echo "in use, locked" || { [ "$verdict" = KEEP ] && echo "kept: $reason" || echo "not selected"; })"
+      continue
+    fi
+    k=$((k+1))
+    if [ $dry -eq 1 ]; then printf '  %s[%d/%d]%s %sdry run%s would remove %s  %s\n' "$D" "$k" "$m" "$Z" "$Y" "$Z" "$(human "$kb")" "$(san "$br")"; res_add dry "$kb" "$br" "dry run, nothing deleted"; continue; fi
+    f=; [ "$verdict" = KEEP ] && f=--force
+    if [ "$DRYRUN" = 1 ]; then out=; elif [ "$pr" = 1 ]; then out=$(gitq -C "$repo" worktree prune 2>&1); else out=$(gitq -C "$repo" worktree remove ${f:+"$f"} "$p" 2>&1); fi
+    if [ $? -eq 0 ]; then
+      doneKB=$((doneKB+kb))
+      printf '  %s[%d/%d]%s %s✔%s %7s  %s  %s%3d%%%s\n' "$D" "$k" "$m" "$Z" "$G" "$Z" "$(human "$kb")" "$(san "$br")" "$C" $((doneKB*100/totalKB)) "$Z"
+      res_add ok "$kb" "$br" "$(dp "$p")"
+    else
+      printf '  %s[%d/%d]%s %s✘%s %s\n' "$D" "$k" "$m" "$Z" "$R" "$Z" "$(san "$br")"
+      res_add fail "$kb" "$br" "$(printf '%s' "$out" | tail -1)"
+    fi
+  done
+  res_report "$start"
+}
+
+wt_cmd() {
+  local sub=list yes=0 dry=0
+  case "${1:-}" in clean) sub=clean; shift ;; list) shift ;; esac
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --older) OLDER=${2:-}; shift ;;
+      -y) yes=1 ;; -n|--dry-run) dry=1 ;;
+      *) err "unknown option: $1 (try: dclean help)"; return 2 ;;
+    esac; shift
+  done
+  case "$OLDER" in ''|*[!0-9]*) err "--older needs a whole number of days"; return 2 ;; esac
+  [ $dry -eq 1 ] && DRYRUN=1
+  [ -x /usr/bin/git ] || { err "git not found (install the Xcode command line tools)"; return 1; }
+  echo "${D}scanning repos, git status and running processes...${Z}"
+  wt_collect
+  if [ "$sub" = clean ]; then
+    [ ${#WT[@]} -eq 0 ] && { ok "no linked worktrees found (searched: ${ROOTS[*]:-no project folders, see dclean help})"; return 0; }
+    wt_show >/dev/null; wt_remove "$yes" "$dry"; [ $dry -eq 1 ] && [ "${DRY_KEEP:-0}" != 1 ] && DRYRUN=0
+  else wt_show; fi
+  return 0
+}
+
+rep() { local n=$2 out=; while [ "$n" -gt 0 ]; do out+=$1; n=$((n-1)); done; printf '%s' "$out"; }
+
+logo() {
+  local i=0 line c
+  local grad=(51 45 39 33 27)
+  [ -t 1 ] || c=0
+  while IFS= read -r line; do
+    if [ -t 1 ]; then printf '  \033[38;5;%sm%s%s\n' "${grad[i]}" "$line" "$Z"; else printf '  %s\n' "$line"; fi
+    i=$((i+1))
+  done <<'LOGO'
+     _      _
+  __| | ___| | ___  __ _ _ __
+ / _` |/ __| |/ _ \/ _` | '_ \
+| (_| | (__| |  __/ (_| | | | |
+ \__,_|\___|_|\___|\__,_|_| |_|
+LOGO
+  printf '  %s✦ reclaim your disk, safely. previews first, nothing deleted without a yes.%s\n\n' "$D" "$Z"
+}
+
+gauge() {
+  local used avail pct col f w=36
+  read -r used avail pct < <(df -k "$DATA_VOL" | awk 'NR==2{gsub("%","",$5); print $3*1024,$4*1024,$5}')
+  col=$G; [ "$pct" -ge 70 ] && col=$Y; [ "$pct" -ge 85 ] && col=$R
+  f=$(( pct * w / 100 ))
+  printf '  %sdisk%s  %s%s%s%s%s  %s%s%%%s  %s%s%s free\n\n' "$D" "$Z" "$col" "$(rep █ "$f")" "$D" "$(rep ░ $((w-f)))" "$Z" "$B" "$pct" "$Z" "$B" "$(awk -v b="$avail" 'BEGIN{printf "%.0fG", b/1073741824}')" "$Z"
+}
+
+# fills ORD (target names) and KB (sizes), biggest first, with a spinner while du runs in parallel
+measure() {
+  local tmp t p k i=0 alive pids=() want=() old
+  local fr=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
+  if [ $# -eq 0 ]; then want=("${NAMES[@]}"); old=
+  else
+    want=("$@")
+    # a clean also changes targets that overlap with it
+    for t in "$@"; do case "$t" in
+      caches) want+=(devcaches) ;; devcaches) want+=(caches) ;;
+      modules) want+=(worktrees) ;; worktrees) want+=(modules) ;;
+    esac; done
+    old=1
+  fi
+  tmp=$(mktemp "$WORK/t.XXXXXX")
+  for t in $(printf '%s\n' "${want[@]}" | sort -u); do ( printf '%s\t%s\n' "$(tsize "$t")" "$t" >> "$tmp" ) & pids+=($!); done
+  while :; do
+    alive=0; for p in "${pids[@]}"; do kill -0 "$p" 2>/dev/null && alive=1; done
+    [ $alive -eq 0 ] && break
+    printf '\r  %s%s%s measuring %s...' "$C" "${fr[i]}" "$Z" "$([ -z "$old" ] && echo 'what is taking space' || echo "$(printf '%s\n' "${want[@]}" | sort -u | tr '\n' ' ')")"
+    i=$(( (i+1) % 10 )); sleep 0.1
+  done
+  printf '\r\033[K'
+  # keep fresh numbers for what we measured, cached ones for the rest
+  if [ -n "$old" ]; then
+    for i in "${!ORD[@]}"; do
+      case " ${want[*]} " in *" ${ORD[i]} "*) ;; *) printf '%s\t%s\n' "${KB[i]}" "${ORD[i]}" >> "$tmp" ;; esac
+    done
+  fi
+  ORD=(); KB=()
+  while IFS=$'\t' read -r k t; do KB+=("$k"); ORD+=("$t"); done < <(sort -rn "$tmp")
+  rm -f "$tmp"
+}
+
+rows() {
+  local cols dw i k t f max w=10 col dim
+  cols=$(tput cols 2>/dev/null || echo 80); dw=$((cols - 50)); [ $dw -lt 12 ] && dw=12
+  max=${KB[0]:-1}; [ "$max" -le 0 ] && max=1
+  printf '  %s #  target      size  usage       risk  what it removes%s\n' "$D" "$Z"
+  printf '  %s%s%s\n' "$D" "$(rep ─ $((cols - 4)))" "$Z"
+  for i in "${!ORD[@]}"; do
+    t=${ORD[i]}; k=${KB[i]}; info "$t"
+    case "$RISK" in LOW) col=$G ;; MED) col=$Y ;; *) col=$R ;; esac
+    f=$(( k * w / max )); [ "$k" -gt 0 ] && [ $f -eq 0 ] && f=1
+    dim=; [ "$k" -le 0 ] && dim=$D
+    printf '  %s%s%2d%s  %-10s %6s  %s%s%s%s  %s%-4s%s  %s%s%s\n' \
+      "$dim" "$B" "$((i+1))" "$Z$dim" "$t" "$([ "$k" -lt 0 ] && echo '?' || { [ "$k" -gt 0 ] && human "$k" || echo -; })" \
+      "$col" "$(rep █ $f)" "$D" "$(rep ░ $((w-f)))$Z" "$col" "$RISK" "$Z" "$D" "${WHAT:0:$dw}" "$Z"
+  done
+  echo
+}
+
+# ---- interactive picker: arrows / j k move, space toggles, other keys are returned in KEY ----
+PICK_L=0; KEY=; CUR=0; N=0
+readkey() {
+  local k s=
+  IFS= read -rsn1 k < /dev/tty || { KEY=q; return; }
+  if [ "$k" = $'\033' ]; then
+    read -rsn2 -t 1 s < /dev/tty || s=
+    case "$s" in '[A') KEY=up ;; '[B') KEY=down ;; *) KEY=esc ;; esac
+  elif [ -z "$k" ]; then KEY=enter
+  elif [ "$k" = ' ' ]; then KEY=space
+  else KEY=$k; fi
+}
+
+# $1 = function that prints the whole block; redraws in place until a key it does not own is pressed
+pick_loop() {
+  local blk
+  while :; do
+    blk=$("$1")
+    printf '\033[?7l'                                   # no line wrapping, so line count stays exact
+    [ "$PICK_L" -gt 0 ] && printf '\033[%dA' "$PICK_L"
+    printf '%s\n' "$blk" | sed $'s/$/\033[K/'
+    printf '\033[J\033[?7h'
+    PICK_L=$(printf '%s\n' "$blk" | wc -l | tr -d ' ')
+    readkey
+    case "$KEY" in
+      up|k) CUR=$(( (CUR + N - 1) % N )) ;;
+      down|j) CUR=$(( (CUR + 1) % N )) ;;
+      space) [ "${LOCK[CUR]:-0}" = 1 ] || SEL[CUR]=$(( 1 - ${SEL[CUR]:-0} )) ;;
+      *) return 0 ;;
+    esac
+  done
+}
+
+render_menu() {
+  local cols dw i k t f max w=10 col row cm box nsel=0 ksel=0 high=0 sum=0 sz
+  cols=$(tput cols 2>/dev/null || echo 80); dw=$((cols - 56)); [ $dw -lt 10 ] && dw=10
+  gauge
+  [ "$DRYRUN" = 1 ] && printf '  %s%s DRY RUN ON %s %snothing will be deleted. Press x to turn it off.%s\n' $'\033[46m' $'\033[30m' "$Z" "$C" "$Z"
+  max=${KB[0]:-1}; [ "$max" -le 0 ] && max=1
+  printf '       %s%-10s %6s  %-10s  %-4s  %s%s\n' "$D" target size usage risk "what it removes" "$Z"
+  for i in "${!ORD[@]}"; do
+    t=${ORD[i]}; k=${KB[i]}; info "$t"
+    case "$RISK" in LOW) col=$G ;; MED) col=$Y ;; *) col=$R ;; esac
+    f=$(( k * w / max )); [ "$k" -gt 0 ] && [ $f -eq 0 ] && f=1; [ "$k" -lt 0 ] && f=0
+    sz=-; [ "$k" -lt 0 ] && sz='?'; [ "$k" -gt 0 ] && sz=$(human "$k")
+    cm=" "; row=; [ "$i" -eq "$CUR" ] && { cm="${C}❯${Z}"; row=$'\033[48;5;236m'; }
+    box="[ ]"; [ "${SEL[i]:-0}" = 1 ] && { box="${G}[x]${Z}"; nsel=$((nsel+1)); [ "$k" -gt 0 ] && ksel=$((ksel+k)); [ "$RISK" = HIGH ] && high=1; }
+    printf '%s %s %s%s %s%-10s %6s  %s%s%s%s  %s%-4s%s%s  %s%s\n' "$row" "$cm" "$row" "$box" "$B" "$t" "$sz" \
+      "$col" "$(rep █ $f)" "$D" "$(rep ░ $((w-f)))" "$col" "$RISK" "$Z$row" "$D" "${WHAT:0:$dw}$Z"
+  done
+  for i in "${!ORD[@]}"; do for t in "${SAFE_ALL[@]}"; do [ "${ORD[i]}" = "$t" ] && [ "${KB[i]}" -gt 0 ] && sum=$((sum + KB[i])); done; done
+  # live detail for the highlighted row: its share of the disk as a bar, plus the full description
+  local dk pc bw=30 bf
+  dk=$(df -k "$DATA_VOL" | awk 'NR==2{print $2}'); info "${ORD[CUR]}"
+  if [ "${KB[CUR]}" -gt 0 ] && [ "${dk:-0}" -gt 0 ]; then
+    pc=$(( KB[CUR] * 1000 / dk )); bf=$(( KB[CUR] * bw / dk )); [ $bf -eq 0 ] && bf=1
+    printf '\n  %s%s%s %s%s%s%s  %d.%d%% of this disk\n' "$B" "${ORD[CUR]}" "$Z" "$C" "$(rep █ $bf)" "$D" "$(rep ░ $((bw-bf)))$Z" $((pc/10)) $((pc%10))
+  else printf '\n  %s%s%s  %ssize not measurable up front%s\n' "$B" "${ORD[CUR]}" "$Z" "$D" "$Z"; fi
+  printf '  %s%s%s\n' "$D" "${WHAT:0:$((cols-4))}" "$Z"
+  echo
+  # status strip: what is safe, what is selected, current modes
+  local mode_del mode_dry sel_txt=
+  if [ "$TRASHMODE" = 0 ]; then mode_del=$'\033[41;97m PERMANENT DELETE \033[0m'; else mode_del=$'\033[42;30m TRASH MODE \033[0m'; fi
+  mode_dry=; [ "$DRYRUN" = 1 ] && mode_dry=$' \033[46;30m DRY RUN \033[0m'
+  [ $nsel -gt 0 ] && sel_txt="   ${B}selected${Z} $nsel · $(human "$ksel")$([ $high -eq 1 ] && printf ' %s(includes HIGH risk)%s' "$R" "$Z")"
+  printf '  %s%s%s\n' "$D" "$(rep ─ $((cols - 4)))" "$Z"
+  printf '  %s✦%s %s%s%s safe to reclaim%s   %s%s%s\n' "$G" "$Z" "$G$B" "$(human "$sum")" "$Z" "$sel_txt" "$mode_del" "$mode_dry" "$Z"
+  echo
+  # key chips: reverse-video key, dim label; short set on narrow terminals
+  kc() { printf '\033[7m %s \033[27m %s%s%s  ' "$1" "$D" "$2" "$Z"; }
+  if [ "$cols" -ge 84 ]; then
+    printf '  '; kc '↑↓' move; kc space select; kc enter 'clean selected or row'; kc a 'all LOW'; kc n none; echo
+    printf '  '; kc x 'dry run'; kc t 'trash/delete'; kc d details; kc w worktrees; kc r rescan; kc q quit; echo
+  else
+    printf '  '; kc '↑↓' move; kc space select; kc enter clean; kc q quit; echo
+    printf '  '; kc a 'all LOW'; kc x dry; kc t trash; kc d info; kc r rescan; echo
+  fi
+  printf '  %slast full scan %s · changes re-measure only what you cleaned%s' "$D" "$STAMP" "$Z"
+}
+
+menu() {
+  local i t cur_name touched=() chosen=() full=1
+  [ -t 0 ] && [ -t 1 ] || { err "the menu needs a terminal. Use: dclean scan | dclean clean NAME"; return 1; }
+  STAMP=; RES_GAUGE=0
+  while :; do
+    if [ $full -eq 1 ]; then
+      printf '\033[2J\033[H'; logo; banner; measure; STAMP=$(date +%H:%M)
+      N=${#ORD[@]}; CUR=0; SEL=(); for ((i=0;i<N;i++)); do SEL[i]=0; done; PICK_L=0; full=0
+    fi
+    pick_loop render_menu
+    touched=(); chosen=()
+    case "$KEY" in
+      q|Q|esc) break ;;
+      a|A) for i in "${!ORD[@]}"; do info "${ORD[i]}"; [ "$RISK" = LOW ] && [ "${KB[i]}" -gt 0 ] && SEL[i]=1; done ;;
+      n|N) for ((i=0;i<N;i++)); do SEL[i]=0; done ;;
+      r|R) full=1 ;;
+      t|T) TRASHMODE=$([ "$TRASHMODE" = 0 ] && echo 1 || echo 0); PICK_L=0; printf '\033[2J\033[H'; logo; banner ;;
+      x|X) DRYRUN=$(( 1 - DRYRUN )); PICK_L=0; printf '\033[2J\033[H'; logo; banner ;;
+      d|D) PICK_L=0; echo; scan_target "${ORD[CUR]}"; echo ;;
+      w|W) PICK_L=0; echo; if [ "$DRYRUN" = 1 ]; then DRY_KEEP=1 wt_cmd clean -n; else wt_cmd clean; fi; touched=(worktrees) ;;
+      enter) for i in "${!ORD[@]}"; do [ "${SEL[i]}" = 1 ] && chosen+=("${ORD[i]}"); done
+             [ ${#chosen[@]} -eq 0 ] && chosen=("${ORD[CUR]}")
+             PICK_L=0; echo; DRY_KEEP=$DRYRUN do_clean "${chosen[@]}"; touched=("${chosen[@]}") ;;
+    esac
+    if [ ${#touched[@]} -gt 0 ] && [ "$DRYRUN" = 1 ]; then echo; printf '  %spress any key to return%s ' "$D" "$Z"; readkey; PICK_L=0; printf '\033[2J\033[H'; logo; banner
+    elif [ ${#touched[@]} -gt 0 ]; then
+      cur_name=${ORD[CUR]}; measure "${touched[@]}"
+      for i in "${!ORD[@]}"; do SEL[i]=0; [ "${ORD[i]}" = "$cur_name" ] && CUR=$i; done
+      echo
+    fi
+  done
+  echo
+}
+
+
+CLI_ROOTS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --root)  [ -n "${2:-}" ] || { echo "dclean: --root needs a folder" >&2; exit 2; }; CLI_ROOTS+=("$2"); shift 2 ;;
+    --root=*) CLI_ROOTS+=("${1#--root=}"); shift ;;
+    --version|-V) echo "dclean $VERSION"; exit 0 ;;
+    -n|--dry-run) DRYRUN=1; DRY_KEEP=1; shift ;;
+    --trash) TRASHMODE=2; shift ;;
+    --delete) TRASHMODE=0; shift ;;
+    *) break ;;
+  esac
+done
+load_roots
+
+cmd="${1:-menu}"; [ $# -gt 0 ] && shift
+case "$cmd" in
+  menu) menu ;;
+  scan) scan "${1:-}" ;;
+  clean) do_clean "$@" ;;
+  worktrees|wt) wt_cmd "$@" ;;
+  version) echo "dclean $VERSION" ;;
+  help|-h|--help) usage ;;
+  *) echo "${R}unknown command: $(san "$cmd")${Z}" >&2; usage; exit 2 ;;
+esac

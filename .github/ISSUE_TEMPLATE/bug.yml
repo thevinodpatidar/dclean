@@ -1,0 +1,11 @@
+name: Bug report
+description: Something broke. If dclean deleted the wrong thing, use a private security advisory instead.
+body:
+  - type: input
+    attributes: { label: dclean version, description: "Output of dclean --version" }
+    validations: { required: true }
+  - type: input
+    attributes: { label: macOS version }
+  - type: textarea
+    attributes: { label: What happened, description: "Include the command. Replace your username and private paths." }
+    validations: { required: true }
