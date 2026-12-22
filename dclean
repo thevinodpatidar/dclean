@@ -1,5 +1,6 @@
 #!/bin/bash
 # dclean: scan disk hogs and clear regenerable caches, with previews and confirmation.
+# shellcheck disable=SC2088  # tildes in messages are literal display text, not paths
 set -u
 VERSION=1.1.0
 TRASHMODE=1   # 1 default: restorable targets go to ~/.Trash; 0 = delete permanently; 2 = trash everything
@@ -186,7 +187,6 @@ docker_guard() {
   ctx=$(cd "$HP" && PATH=$PATH_USER "$exe" context show 2>/dev/null)
   host=$(cd "$HP" && PATH=$PATH_USER "$exe" context inspect --format '{{.Endpoints.docker.Host}}' "$ctx" 2>/dev/null)
   case "$host" in unix://*) ;; *) [ "${1:-}" = -q ] || err "Docker context '$(san "$ctx")' points to '$(san "$host")', not a local socket. Refusing to prune it."; return 1 ;; esac
-  DOCKER_ENDPOINT=$host
 }
 
 # project folders to scan: --root flags, else ~/.config/dclean/roots (data file, never sourced), else common names
@@ -761,7 +761,7 @@ render_wt() {
 
 # pick which worktrees to remove from a checklist, confirm risky ones, remove, then show the result panel
 wt_remove() {
-  local yes=$1 dry=$2 start i n=0 m=0 a tok p repo br kb age dirty ahead merged inuse pr verdict reason
+  local yes=$1 dry=$2 start i n=0 m=0 a p repo br kb age dirty ahead merged inuse pr verdict reason
   local ROWS=() SEL=() LOCK=() out f k doneKB=0 totalKB=0 risky=()
   start=$(avail_kb); RES=()
   [ -z "$SORTED" ] && return 0
@@ -867,9 +867,8 @@ wt_cmd() {
 rep() { local n=$2 out=; while [ "$n" -gt 0 ]; do out+=$1; n=$((n-1)); done; printf '%s' "$out"; }
 
 logo() {
-  local i=0 line c
+  local i=0 line
   local grad=(51 45 39 33 27)
-  [ -t 1 ] || c=0
   while IFS= read -r line; do
     if [ -t 1 ]; then printf '  \033[38;5;%sm%s%s\n' "${grad[i]}" "$line" "$Z"; else printf '  %s\n' "$line"; fi
     i=$((i+1))
@@ -884,8 +883,8 @@ LOGO
 }
 
 gauge() {
-  local used avail pct col f w=36
-  read -r used avail pct < <(df -k "$DATA_VOL" | awk 'NR==2{gsub("%","",$5); print $3*1024,$4*1024,$5}')
+  local avail pct col f w=36
+  read -r _ avail pct < <(df -k "$DATA_VOL" | awk 'NR==2{gsub("%","",$5); print $3*1024,$4*1024,$5}')
   col=$G; [ "$pct" -ge 70 ] && col=$Y; [ "$pct" -ge 85 ] && col=$R
   f=$(( pct * w / 100 ))
   printf '  %sdisk%s  %s%s%s%s%s  %s%s%%%s  %s%s%s free\n\n' "$D" "$Z" "$col" "$(rep █ "$f")" "$D" "$(rep ░ $((w-f)))" "$Z" "$B" "$pct" "$Z" "$B" "$(awk -v b="$avail" 'BEGIN{printf "%.0fG", b/1073741824}')" "$Z"
@@ -990,7 +989,7 @@ render_menu() {
     sz=-; [ "$k" -lt 0 ] && sz='?'; [ "$k" -gt 0 ] && sz=$(human "$k")
     cm=" "; row=; [ "$i" -eq "$CUR" ] && { cm="${C}❯${Z}"; row=$'\033[48;5;236m'; }
     box="[ ]"; [ "${SEL[i]:-0}" = 1 ] && { box="${G}[x]${Z}"; nsel=$((nsel+1)); [ "$k" -gt 0 ] && ksel=$((ksel+k)); [ "$RISK" = HIGH ] && high=1; }
-    printf '%s %s %s%s %s%-10s %6s  %s%s%s%s  %s%-4s%s%s  %s%s\n' "$row" "$cm" "$row" "$box" "$B" "$t" "$sz" \
+    printf '%s %s %s%s %s%-10s %6s  %s%s%s%s  %s%-4s%s  %s%s\n' "$row" "$cm" "$row" "$box" "$B" "$t" "$sz" \
       "$col" "$(rep █ $f)" "$D" "$(rep ░ $((w-f)))" "$col" "$RISK" "$Z$row" "$D" "${WHAT:0:$dw}$Z"
   done
   for i in "${!ORD[@]}"; do for t in "${SAFE_ALL[@]}"; do [ "${ORD[i]}" = "$t" ] && [ "${KB[i]}" -gt 0 ] && sum=$((sum + KB[i])); done; done

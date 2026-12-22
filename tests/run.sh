@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC1090,SC2034  # the sandbox sources the script under test and sets its variables
 # Security regression tests. Everything runs in a throwaway HOME-like tree; real files are never touched.
 set -u
 D=$(cd "$(dirname "$0")/.." && pwd); BIN=$D/dclean
@@ -48,7 +49,8 @@ tm() { TRASHMODE=1; safe_rm caches "$SB/home/Library/Caches/Moveme"; }
 run tm >/dev/null 2>&1; t "trash mode moves out of Caches" "$([ -e "$SB/home/Library/Caches/Moveme" ] && echo there || echo gone)" gone
 t "trash mode keeps data in Trash" "$(cat "$SB/home/.Trash/Moveme/f" 2>/dev/null)" data
 mkdir -p "$SB/home/Library/Caches/Moveme"; echo two > "$SB/home/Library/Caches/Moveme/f"; run tm >/dev/null 2>&1
-t "trash mode never overwrites same name" "$(ls "$SB/home/.Trash" | grep -c '^Moveme')" 2
+nm=0; for f in "$SB/home/.Trash"/Moveme*; do [ -e "$f" ] && nm=$((nm+1)); done
+t "trash mode never overwrites same name" "$nm" 2
 tm_bad() { TRASHMODE=1; safe_rm caches "$SB/home/.ssh" >/dev/null 2>&1; echo $?; }
 t "trash mode still refuses forbidden paths" "$(run tm_bad)" 1
 mkdir -p "$SB/home/Library/Caches/Other"; tm_dry() { TRASHMODE=1; DRYRUN=1; safe_rm caches "$SB/home/Library/Caches/Other"; }
