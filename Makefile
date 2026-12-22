@@ -4,7 +4,7 @@ lint:      ## shellcheck + syntax (needs: brew install shellcheck)
 	bash -n dclean && shellcheck -S warning dclean tests/run.sh packaging/release.sh
 test:      ## sandboxed security tests, touches none of your files
 	tests/run.sh
-release: lint test   ## build dist/ tarball, checksum, formula
+release:   ## tests, then build dist/ tarball and checksum
 	packaging/release.sh
 install:   ## copy to PREFIX (default ~/.local) with man page
 	install -d $(PREFIX)/bin $(PREFIX)/share/man/man1

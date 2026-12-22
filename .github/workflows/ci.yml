@@ -3,12 +3,23 @@ on:
   push: { branches: [main] }
   pull_request:
 permissions: { contents: read }
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
-  test:
-    runs-on: macos-latest
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
-      - run: brew install shellcheck
-      - run: make lint
+      - run: shellcheck -S warning dclean tests/run.sh packaging/release.sh
+      - run: bash -n dclean
+  test:
+    # dclean is macOS only (dscl, /System/Volumes/Data), so the tests need a macOS runner
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
       - run: make test
