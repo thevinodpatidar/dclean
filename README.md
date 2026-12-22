@@ -50,6 +50,15 @@ Requires macOS and the stock `/bin/bash` 3.2. Docker, pnpm (via corepack) and Xc
 
 See [SECURITY.md](SECURITY.md) for the threat model and limits.
 
+## Shell integration
+
+```
+dclean completion zsh  > "${fpath[1]}/_dclean"     # zsh
+dclean completion bash > /usr/local/etc/bash_completion.d/dclean
+make install                                        # binary + man page into ~/.local (PREFIX=...)
+```
+Output honours `NO_COLOR` and `--no-color`. Exit codes: 0 ok, 1 a step failed or was refused, 2 bad usage, 130 interrupted.
+
 ## Project folders
 
 `turbo`, `modules` and `worktrees` scan project folders. Choose them with `--root DIR` (repeatable) or `~/.config/dclean/roots` (one absolute path per line, owned by you, not group or world writable). Default: whichever of `~/Desktop ~/Developer ~/Projects ~/code ~/src ~/dev ~/work ~/repos` exist.
@@ -67,4 +76,4 @@ rm -rf ~/.config/dclean               # optional: your roots file
 
 ## Tests
 
-`tests/run.sh` runs 53 checks in a throwaway sandbox (path escapes, symlinks, sensitive files, dry run, hostile git config). It touches none of your files.
+`tests/run.sh` runs 60 checks in a throwaway sandbox (path escapes, symlinks, sensitive files, dry run, hostile git config). It touches none of your files.

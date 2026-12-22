@@ -7,9 +7,10 @@ pass=0; failn=0
 t() { if [ "$2" = "$3" ]; then pass=$((pass+1)); printf 'ok   %s\n' "$1"; else failn=$((failn+1)); printf 'FAIL %s (got %s, want %s)\n' "$1" "$2" "$3"; fi; }
 
 # load the functions only (everything before the CLI parser), with H pointing at a sandbox
+PLACEHOLDER="dclean-test-fixture-not-a-credential"
 SB=$(mktemp -d); SB=$(cd -P "$SB" && pwd -P)
 mkdir -p "$SB/home/Library/Caches/App" "$SB/home/Library/Logs" "$SB/home/Desktop/proj/node_modules/x" "$SB/home/.ssh" "$SB/home/Downloads" "$SB/outside"
-echo secret > "$SB/home/.ssh/id_ed25519"; echo keep > "$SB/outside/precious"
+echo "$PLACEHOLDER" > "$SB/home/.ssh/id_ed25519"; echo keep > "$SB/outside/precious"
 LIB=$SB/lib.sh
 sed -e '/^CLI_ROOTS=()/,$d' -e '/^\[ "\$(id -u)" -eq 0 \]/d' -e '/^H=\$(dscl/,/^\[ "\$H" = /d' "$BIN" > "$LIB"
 run() { ( H="$SB/home"; HOME=$H; export HOME; source "$LIB" >/dev/null 2>&1; TRASHMODE=0; HP=$H; PROT=("$HP" "$HP/.ssh" "$HP/Library" "$HP/Desktop" "$HP/Downloads"); ROOTS=("$HP/Desktop"); "$@" ); }
@@ -84,14 +85,14 @@ t "no eval" "$(grep -cE '(^|[^a-z_])eval[ (]' "$BIN" | tr -d ' ')" 0
 t "no sudo" "$(grep -cE '\bsudo\b' "$BIN" | tr -d ' ')" 1   # only the warning text
 t "rm only in safe_rm and cleanup" "$(grep -nE '\brm -rf\b' "$BIN" | grep -vcE 'safe_rm\(\)|cleanup\(\)|#|rm -rf -- "\$PH"|rm -rf -- "\$WORK"')" 0
 # 9b sensitive data is never deleted by user-data targets
-mkdir -p "$SB/home/.Trash/proj"; echo K > "$SB/home/.Trash/proj/.env"; echo x > "$SB/home/.Trash/proj/readme"
+mkdir -p "$SB/home/.Trash/proj"; echo "$PLACEHOLDER" > "$SB/home/.Trash/proj/.env"; echo x > "$SB/home/.Trash/proj/readme"
 run safe_rm trash "$SB/home/.Trash/proj" >/dev/null 2>&1; t "trash folder with .env kept" "$([ -f "$SB/home/.Trash/proj/.env" ] && echo kept || echo lost)" kept
-echo K > "$SB/home/.Trash/id_rsa"; run safe_rm trash "$SB/home/.Trash/id_rsa" >/dev/null 2>&1; t "private key file kept" "$([ -f "$SB/home/.Trash/id_rsa" ] && echo kept || echo lost)" kept
+echo "$PLACEHOLDER" > "$SB/home/.Trash/id_rsa"; run safe_rm trash "$SB/home/.Trash/id_rsa" >/dev/null 2>&1; t "private key file kept" "$([ -f "$SB/home/.Trash/id_rsa" ] && echo kept || echo lost)" kept
 echo ok > "$SB/home/.Trash/plain.txt"; run safe_rm trash "$SB/home/.Trash/plain.txt" >/dev/null 2>&1; t "plain trash file removed" "$([ -f "$SB/home/.Trash/plain.txt" ] && echo kept || echo gone)" gone
-mkdir -p "$SB/home/Library/Caches/Brave"; echo c > "$SB/home/Library/Caches/Brave/Cookies"; run safe_rm caches "$SB/home/Library/Caches/Brave" >/dev/null 2>&1; t "cache dir with cookies kept" "$([ -f "$SB/home/Library/Caches/Brave/Cookies" ] && echo kept || echo lost)" kept
-mkdir -p "$SB/home/Desktop/proj/node_modules/pkg"; echo k > "$SB/home/Desktop/proj/node_modules/pkg/test.pem"; run safe_rm modules "$SB/home/Desktop/proj/node_modules" >/dev/null 2>&1; t "node_modules with bundled test key still removable" "$([ -d "$SB/home/Desktop/proj/node_modules" ] && echo kept || echo gone)" gone
+mkdir -p "$SB/home/Library/Caches/Brave"; echo "$PLACEHOLDER" > "$SB/home/Library/Caches/Brave/Cookies"; run safe_rm caches "$SB/home/Library/Caches/Brave" >/dev/null 2>&1; t "cache dir with cookies kept" "$([ -f "$SB/home/Library/Caches/Brave/Cookies" ] && echo kept || echo lost)" kept
+mkdir -p "$SB/home/Desktop/proj/node_modules/pkg"; echo "$PLACEHOLDER" > "$SB/home/Desktop/proj/node_modules/pkg/test.pem"; run safe_rm modules "$SB/home/Desktop/proj/node_modules" >/dev/null 2>&1; t "node_modules with bundled test key still removable" "$([ -d "$SB/home/Desktop/proj/node_modules" ] && echo kept || echo gone)" gone
 # worktree with a gitignored .env is KEEP
-WR=$SB/home/Desktop/repo; mkdir -p "$WR"; ( cd "$WR" && git init -q -b main . && git -c user.email=a@b -c user.name=t commit -q --allow-empty -m i && git worktree add -q ../wtree -b w && echo '.env' > ../wtree/.gitignore && echo S > ../wtree/.env )
+WR=$SB/home/Desktop/repo; mkdir -p "$WR"; ( cd "$WR" && git init -q -b main . && git -c user.email=a@b -c user.name=t commit -q --allow-empty -m i && git worktree add -q ../wtree -b w && echo '.env' > ../wtree/.gitignore && echo "$PLACEHOLDER" > ../wtree/.env )
 wt_v() { wt_repos() { echo "$WR"; }; wt_collect; printf '%s\n' "${WT[@]}" | awk -F'\t' '{print $11}'; }
 v=$(run wt_v); t "worktree with ignored .env is KEEP" "$v" KEEP
 # 9c DRY RUN: nothing may be deleted or executed, for every purge target and every tool call
@@ -111,6 +112,14 @@ t "dry run: still refuses forbidden paths" "$(run dry_bad)" 1
 # flag works anywhere on the real binary and never needs a prompt
 out=$("$BIN" clean npm -n 2>&1 </dev/null); t "dry run flag after target accepted" "$(printf '%s' "$out" | grep -cq 'nothing was deleted\|nothing to clean\|DRY RUN' && echo 1)" 1
 out=$("$BIN" -n clean npm 2>&1 </dev/null); t "global -n accepted" "$(printf '%s' "$out" | grep -cq 'nothing was deleted\|nothing to clean\|DRY RUN' && echo 1)" 1
+# 9d CLI conventions
+t "no-color output has no escapes" "$("$BIN" --no-color help 2>&1 | LC_ALL=C grep -c $'\033')" 0
+t "NO_COLOR honoured" "$(NO_COLOR=1 "$BIN" help 2>&1 | LC_ALL=C grep -c $'\033')" 0
+t "zsh completion lists targets" "$("$BIN" completion zsh | grep -c 'caches')" 1
+t "bash completion is valid bash" "$("$BIN" completion bash | bash -n && echo ok)" ok
+"$BIN" completion fish >/dev/null 2>&1; t "completion bad shell exits 2" $? 2
+"$BIN" bogus >/dev/null 2>&1; t "unknown command exits 2" $? 2
+t "man page present" "$([ -s "$D/man/dclean.1" ] && echo yes)" yes
 # 10 git hooks / fsmonitor in a hostile repo must not run
 HR=$SB/home/Desktop/hostile; mkdir -p "$HR"; ( cd "$HR" && git init -q . && git config core.fsmonitor "touch $SB/PWNED_fsmonitor; echo" && mkdir -p .git/hooks && printf '#!/bin/sh\ntouch %s/PWNED_hook\n' "$SB" > .git/hooks/post-checkout && chmod +x .git/hooks/post-checkout && git -c user.email=a@b -c user.name=t commit -q --allow-empty -m i ); rm -f "$SB/PWNED_fsmonitor" "$SB/PWNED_hook"
 run gitq -C "$HR" status --porcelain >/dev/null 2>&1; run gitq -C "$HR" worktree list >/dev/null 2>&1

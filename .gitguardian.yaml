@@ -1,0 +1,6 @@
+# Test fixtures create empty-looking files named like credentials (id_rsa, .env, *.pem) filled with a
+# fixed placeholder string. They exist to prove dclean refuses to delete such files. No real secrets here.
+version: 2
+secret:
+  ignored_paths:
+    - tests/**

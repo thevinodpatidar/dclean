@@ -2,7 +2,7 @@
 # dclean: scan disk hogs and clear regenerable caches, with previews and confirmation.
 # shellcheck disable=SC2088  # tildes in messages are literal display text, not paths
 set -u
-VERSION=1.1.0
+VERSION=1.2.0
 TRASHMODE=1   # 1 default: restorable targets go to ~/.Trash; 0 = delete permanently; 2 = trash everything
 DRYRUN=0   # 1 = nothing may be deleted or run; enforced inside safe_rm, run_live and wt_remove
 
@@ -226,9 +226,46 @@ EOF
   printf '%s\n' "$Z"
 }
 
-if [ -t 1 ]; then
+COLOR=1; { [ -n "${NO_COLOR:-}" ] || [ "${TERM:-}" = dumb ] || [ ! -t 1 ]; } && COLOR=0
+if [ "$COLOR" = 1 ]; then
   B=$'\e[1m'; D=$'\e[2m'; R=$'\e[31m'; G=$'\e[32m'; Y=$'\e[33m'; C=$'\e[36m'; Z=$'\e[0m'
 else B=; D=; R=; G=; Y=; C=; Z=; fi
+
+# print a shell completion script: dclean completion zsh|bash
+completion() {
+  local cmds="menu scan clean worktrees version completion help" tg="${NAMES[*]} all"
+  case "$1" in
+    zsh) cat <<EOF
+#compdef dclean
+_dclean() {
+  local -a cmds targets
+  cmds=(${cmds}); targets=(${tg})
+  if (( CURRENT == 2 )); then _describe 'command' cmds
+  else
+    case \$words[2] in
+      scan|clean) compadd -a targets; compadd -- -n --dry-run -y --trash --delete ;;
+      completion) compadd zsh bash ;;
+    esac
+  fi
+}
+_dclean "\$@"
+EOF
+    ;;
+    bash) cat <<EOF
+_dclean() {
+  local cur=\${COMP_WORDS[COMP_CWORD]}
+  if [ "\$COMP_CWORD" -eq 1 ]; then COMPREPLY=(\$(compgen -W "${cmds}" -- "\$cur")); return; fi
+  case \${COMP_WORDS[1]} in
+    scan|clean) COMPREPLY=(\$(compgen -W "${tg} -n --dry-run -y --trash --delete" -- "\$cur")) ;;
+    completion) COMPREPLY=(\$(compgen -W "zsh bash" -- "\$cur")) ;;
+  esac
+}
+complete -F _dclean dclean
+EOF
+    ;;
+    *) err "usage: dclean completion zsh|bash"; return 2 ;;
+  esac
+}
 
 usage() {
 cat <<EOF
@@ -263,6 +300,10 @@ ${B}FLAGS${Z}
   default         caches, shots, installers move to ~/.Trash (restorable); regenerable targets are removed for good
   --delete        delete everything permanently, no Trash (menu key t toggles)
   --trash         send every target to ~/.Trash (the trash target itself still empties it)
+  --no-color      plain output (also honours NO_COLOR and TERM=dumb)
+  dclean completion zsh|bash   print a shell completion script
+
+${B}EXIT CODES${Z}  0 ok   1 a clean step failed or refused   2 bad usage   130 interrupted
   -n, --dry-run   dry run: run the whole flow, list every item that WOULD go, delete nothing (no prompts)
                   works for every target and command: dclean clean -n docker | dclean -n clean all | dclean worktrees clean -n
                   in the menu press x to switch dry run on or off
@@ -870,7 +911,7 @@ logo() {
   local i=0 line
   local grad=(51 45 39 33 27)
   while IFS= read -r line; do
-    if [ -t 1 ]; then printf '  \033[38;5;%sm%s%s\n' "${grad[i]}" "$line" "$Z"; else printf '  %s\n' "$line"; fi
+    if [ "$COLOR" = 1 ]; then printf '  \033[38;5;%sm%s%s\n' "${grad[i]}" "$line" "$Z"; else printf '  %s\n' "$line"; fi
     i=$((i+1))
   done <<'LOGO'
      _      _
@@ -1066,6 +1107,7 @@ while [ $# -gt 0 ]; do
     -n|--dry-run) DRYRUN=1; DRY_KEEP=1; shift ;;
     --trash) TRASHMODE=2; shift ;;
     --delete) TRASHMODE=0; shift ;;
+    --no-color) NO_COLOR=1; export NO_COLOR; shift ;;
     *) break ;;
   esac
 done
@@ -1078,6 +1120,7 @@ case "$cmd" in
   clean) do_clean "$@" ;;
   worktrees|wt) wt_cmd "$@" ;;
   version) echo "dclean $VERSION" ;;
+  completion) completion "${1:-}" ;;
   help|-h|--help) usage ;;
   *) echo "${R}unknown command: $(san "$cmd")${Z}" >&2; usage; exit 2 ;;
 esac

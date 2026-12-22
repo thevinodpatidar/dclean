@@ -1,0 +1,48 @@
+.TH DCLEAN 1 "2026" "dclean" "User Commands"
+.SH NAME
+dclean \- find disk hogs on macOS and clean the safe ones
+.SH SYNOPSIS
+.B dclean
+[\fB\-n\fR] [\fB\-\-root\fR \fIDIR\fR] [\fB\-\-no\-color\fR] [\fB\-\-delete\fR|\fB\-\-trash\fR] [\fIcommand\fR] [\fIargs\fR]
+.SH DESCRIPTION
+Scans well-known space hogs and removes them after a preview and a confirmation. Caches, screenshots and installers go to the Trash by default; regenerable targets are removed permanently. Always try a dry run first.
+.SH COMMANDS
+.TP
+.B (none)
+Interactive menu: arrows move, space selects, enter cleans.
+.TP
+.B scan [NAME]
+Sizes of all targets, or the biggest items of one target.
+.TP
+.B clean [\-n] [\-y] NAME...|all
+Clean targets. \fBall\fR runs only LOW risk targets.
+.TP
+.B worktrees [clean] [\-n] [\-y] [\-\-older DAYS]
+List git worktrees with SAFE, REVIEW or KEEP verdicts, or choose some to remove.
+.TP
+.B completion zsh|bash
+Print a shell completion script.
+.SH OPTIONS
+.TP
+.BR \-n ", " \-\-dry\-run
+Run the whole flow, list what would go, change nothing.
+.TP
+.B \-\-delete
+Remove permanently instead of using the Trash.
+.TP
+.B \-\-trash
+Send every target to the Trash.
+.TP
+.B \-\-root DIR
+Project folder to scan (repeatable, inside your home).
+.TP
+.B \-\-no\-color
+Plain output. Also honours NO_COLOR and TERM=dumb.
+.SH FILES
+.TP
+.I ~/.config/dclean/roots
+One absolute project folder per line. Must be owned by you and not group or world writable.
+.SH EXIT STATUS
+0 success, 1 a step failed or was refused, 2 bad usage, 130 interrupted.
+.SH SECURITY
+Refuses to run as root. See SECURITY.md in the source repository.
